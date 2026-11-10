@@ -1,7 +1,7 @@
 # Build artifacts
-build/
-bin/
-out/
+/build/
+/bin/
+/out/
 *.exe
 *.dll
 *.pdb

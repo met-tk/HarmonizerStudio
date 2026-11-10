@@ -11,12 +11,10 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-if not exist build (
-    cmake -B build -G "Visual Studio 17 2022" -A x64
-    if %errorlevel% neq 0 (
-        echo [ERROR] CMake configuration failed.
-        exit /b 1
-    )
+cmake -B build -G "Visual Studio 17 2022" -A x64
+if %errorlevel% neq 0 (
+    echo [ERROR] CMake configuration failed.
+    exit /b 1
 )
 
 cmake --build build --config Release --parallel

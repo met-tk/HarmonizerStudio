@@ -16,7 +16,7 @@ class TransportBar : public juce::Component,
                      public CubaseTheme::Listener
 {
 public:
-    TransportBar(MidiModel& model, AudioEngine& engine, std::function<void()> onOpenPreferences, class TrackModel* tm = nullptr);
+    TransportBar(MidiModel& model, AudioEngine& engine, class TrackModel* tm = nullptr);
     ~TransportBar() override;
 
     void themeChanged() override;
@@ -38,7 +38,7 @@ private:
     MidiModel& midiModel;
     AudioEngine& audioEngine;
     class TrackModel* trackModel = nullptr;
-    std::function<void()> openPreferencesCallback;
+    double dragStartBpm = 120.0;
 
     // Custom Vector Transport Button (alias to DAWIconButton)
     using TransportButton = DAWIconButton;

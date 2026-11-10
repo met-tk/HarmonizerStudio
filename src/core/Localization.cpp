@@ -33,7 +33,9 @@ void Localization::saveConfig()
 
     juce::XmlElement root("LanguageSettings");
     root.setAttribute("language", (int)currentLang);
-    root.writeTo(file);
+    juce::TemporaryFile temporary(file);
+    if (root.writeTo(temporary.getFile()))
+        temporary.overwriteTargetFileWithTemporary();
 }
 
 void Localization::loadConfig()
@@ -70,6 +72,45 @@ void Localization::initDictionary()
     {
         zhStrings[juce::String::fromUTF8(en)] = juce::String::fromUTF8(zh);
     };
+
+    // VST loading, recovery and scan feedback
+    add("Retry Load", "重试加载");
+    add("Retry Failed", "重试失败插件");
+    add("Blocked", "已隔离");
+    add("General", "常规");
+    add("General / Editing Preferences:", "常规与编辑设置：");
+    add("VST3 Search Directories:", "VST3 搜索目录：");
+    add("Installed Plugins:", "已发现的插件：");
+    add("Add Folder", "添加目录");
+    add("Remove Folder", "移除目录");
+    add("Reset Default", "恢复默认");
+    add("+ Import .vst3 File Directly...", "导入 VST3 文件或目录…");
+    add("Instrument", "乐器");
+    add("Effect", "效果器");
+    add("Repair or reinstall blocked plugins before retrying. Ordinary scans skip them.", "请先修复或重装已隔离的插件，再重试。普通扫描会跳过这些插件。");
+    add("Cancel Scan", "取消扫描");
+    add("Scan cancelled", "扫描已取消");
+    add("Scan complete", "扫描完成");
+    add("Finding VST3 plugins...", "正在查找 VST3 插件…");
+    add("plugins", "个插件");
+    add("failed", "个失败");
+    add("Unavailable", "未加载");
+    add("Loaded", "已加载");
+    add("Saved", "工程中已保存");
+    add("Open Instrument", "打开乐器界面");
+    add("Clear Scan Cache", "清空扫描缓存");
+    add("Clear the scan cache? Loaded instruments and saved project sounds will be kept.", "清空扫描缓存？当前已加载的乐器和工程音色会保留；之后可重新扫描。");
+    add("Invalid audio configuration or plugin state.", "音频配置或插件状态无效。");
+    add("This plugin previously crashed. Repair it, then use Retry Failed in VST3 settings.", "此插件曾导致崩溃。请修复或重装插件，再到 VST3 设置中点击“重试失败插件”。");
+    add("The plugin threw an exception while loading.", "插件加载时发生异常，请检查安装及授权状态。");
+    add("Plugin could not be loaded.", "无法加载插件，请检查插件安装及授权状态。");
+    add("Unsupported plugin channel count.", "插件的音频通道数超出支持范围。");
+    add("The instrument has no usable audio output.", "无法启用乐器的主音频输出，请检查插件的输出配置。");
+    add("The plugin editor failed. This plugin has been blocked for future loads.", "插件界面打开失败，已隔离此插件，后续不会自动加载。请检查插件安装。");
+    add("The plugin could not prepare or restore its sound. The previous instrument is unchanged.", "插件初始化或恢复音色失败，原乐器保持不变。");
+    add("Instrument not found. Scan or import its VST3 file, then retry. Saved sound is preserved.", "未找到乐器。请扫描或导入对应的 VST3 文件后重试，原音色已保留。");
+    add("Some instruments could not be restored", "部分乐器未能恢复");
+    add("Using built-in instruments temporarily. Saved sounds are preserved. Scan or import the plugins, then retry on each track.", "暂用内置乐器，原插件配置和音色已保留。请扫描或导入插件，再点击轨道上的“重试加载”。");
 
     // Menus
     add("File", "文件");
@@ -231,6 +272,11 @@ void Localization::initDictionary()
     add("Language / 语言", "语言 / Language");
     add("Scan for VST3 Plugins", "扫描 VST3 插件目录");
     add("Scanning VST3...", "正在检索 VST3 插件...");
+    add("Clear All Plugins", "清除所有插件");
+    add("Clear Plugin List", "清除插件列表");
+    add("Remove all scanned plugins from the list? Tracks using them fall back to the built-in instrument.",
+        "确定从列表中移除所有已扫描的插件吗？正在使用这些插件的轨道将回退为内置乐器。");
+    add("Clear", "清除");
     add("Standard VST3 search path: C:\\Program Files\\Common Files\\VST3", "标准 VST3 检索目录: C:\\Program Files\\Common Files\\VST3");
     add("Cubase Style Key Commands", "Cubase 风格快捷键对照表");
     add("Select Interface Language:", "选择界面语言 (Select Language):");

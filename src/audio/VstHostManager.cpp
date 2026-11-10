@@ -1,5 +1,6 @@
 #include "VstHostManager.h"
 #include <cmath>
+#include "../core/Localization.h"
 #include <thread>
 
 namespace Harmonizer
@@ -10,18 +11,141 @@ constexpr int maxSupportedPluginChannels = 256;
 constexpr int maxSupportedBlockSize = 65536;
 }
 
+// Temporary diagnostic logging to file (release builds have no console)
+void VstHostManager::debugLog(const juce::String& message)
+{
+    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                   .getChildFile("HarmonizerStudio");
+    dir.createDirectory();
+    dir.getChildFile("load_debug.log").appendText(juce::Time::getCurrentTime().toString(true, true) + "  " + message + "\n");
+}
+
+//==============================================================================
+// Load guard ("dead man's switch")
+//
+// A plugin whose constructor can terminate the whole process (broken installs
+// do this) leaves the guard file behind because execution never returns. The
+// next start promotes that leftover marker into the blacklist and refuses to
+// instantiate the plugin again. Explicitly retrying and successfully probing
+// that plugin clears its blacklist entry after repair or reinstallation.
+juce::File VstHostManager::loadGuardFile() const
+{
+    return configDirectory.getChildFile("vst_load_guard.xml");
+}
+
+void VstHostManager::writeLoadGuard(const juce::String& identifier, const juce::String& filePath)
+{
+    juce::XmlElement root("LoadGuard");
+    if (identifier.isNotEmpty())
+        root.setAttribute("loading", identifier);
+    if (filePath.isNotEmpty())
+        root.setAttribute("loadingPath", filePath);
+    for (int i = 0; i < juce::jmax(blockedPluginIdentifiers.size(), blockedPluginPaths.size()); ++i)
+    {
+        auto* elem = root.createNewChildElement("Blacklisted");
+        if (i < blockedPluginIdentifiers.size())
+            elem->setAttribute("id", blockedPluginIdentifiers[i]);
+        if (i < blockedPluginPaths.size())
+            elem->setAttribute("path", blockedPluginPaths[i]);
+    }
+    auto file = loadGuardFile();
+    file.getParentDirectory().createDirectory();
+    juce::TemporaryFile temporary(file);
+    if (root.writeTo(temporary.getFile()))
+        temporary.overwriteTargetFileWithTemporary();
+}
+
+void VstHostManager::saveBlacklistFile()
+{
+    if (blockedPluginIdentifiers.isEmpty() && blockedPluginPaths.isEmpty())
+    {
+        loadGuardFile().deleteFile();
+        return;
+    }
+    juce::XmlElement root("LoadGuard");
+    const int count = juce::jmax(blockedPluginIdentifiers.size(), blockedPluginPaths.size());
+    for (int i = 0; i < count; ++i)
+    {
+        auto* elem = root.createNewChildElement("Blacklisted");
+        if (i < blockedPluginIdentifiers.size())
+            elem->setAttribute("id", blockedPluginIdentifiers[i]);
+        if (i < blockedPluginPaths.size())
+            elem->setAttribute("path", blockedPluginPaths[i]);
+    }
+    auto file = loadGuardFile();
+    file.getParentDirectory().createDirectory();
+    juce::TemporaryFile temporary(file);
+    if (root.writeTo(temporary.getFile()))
+        temporary.overwriteTargetFileWithTemporary();
+}
+
+void VstHostManager::clearLoadGuard()
+{
+    saveBlacklistFile();
+}
+
+void VstHostManager::readLoadGuardState()
+{
+    blockedPluginIdentifiers.clear();
+    blockedPluginPaths.clear();
+    if (auto xml = juce::parseXML(loadGuardFile()))
+    {
+        const auto leftover = xml->getStringAttribute("loading");
+        if (leftover.isNotEmpty())
+        {
+            blockedPluginIdentifiers.addIfNotAlreadyThere(leftover);
+            debugLog("load guard: previous session died loading '" + leftover + "'; plugin blacklisted");
+        }
+        const auto leftoverPath = xml->getStringAttribute("loadingPath");
+        if (leftoverPath.isNotEmpty())
+        {
+            blockedPluginPaths.addIfNotAlreadyThere(leftoverPath);
+            debugLog("load guard: blacklisting plugin file '" + leftoverPath + "'");
+        }
+        for (auto* elem : xml->getChildIterator())
+        {
+            if (elem->hasTagName("Blacklisted"))
+            {
+                const auto id = elem->getStringAttribute("id");
+                if (id.isNotEmpty())
+                    blockedPluginIdentifiers.addIfNotAlreadyThere(id);
+                const auto path = elem->getStringAttribute("path");
+                if (path.isNotEmpty())
+                    blockedPluginPaths.addIfNotAlreadyThere(path);
+            }
+        }
+    }
+
+    // A leftover JUCE scan pedal names the files that killed a scan; block
+    // them from loading as well so they cannot kill the app outside of scans.
+    auto pedal = configDirectory.getChildFile("vst_pedal.txt");
+    if (pedal.existsAsFile())
+    {
+        for (const auto& lineRef : juce::StringArray::fromTokens(pedal.loadFileAsString(), "\r\n", ""))
+        {
+            auto path = lineRef.trim();
+            if (path.isNotEmpty() && blockedPluginPaths.addIfNotAlreadyThere(path))
+                debugLog("load guard: scan crash detected for '" + path + "'; plugin blacklisted");
+        }
+    }
+
+    saveBlacklistFile(); // drops any leftover markers, keeps the blacklist
+    if (loadGuardFile().existsAsFile()) pedal.deleteFile();
+}
+
 PluginEditorWindow::PluginEditorWindow(juce::AudioPluginInstance* plugin, const juce::String& pluginName, std::function<void()> onClose)
     : juce::DocumentWindow(pluginName + " (VST3 Editor)",
                            juce::Colour(0xff25272c),
                            juce::DocumentWindow::closeButton | juce::DocumentWindow::minimiseButton),
-      activePlugin(plugin),
       onCloseCallback(std::move(onClose))
 {
     setUsingNativeTitleBar(true);
 
-    if (activePlugin != nullptr)
+    if (plugin != nullptr)
     {
-        if (auto* editor = activePlugin->createEditorIfNeeded())
+        auto* editor = plugin->createEditorAndMakeActive();
+        if (editor == nullptr) editor = new juce::GenericAudioProcessorEditor(*plugin);
+        if (editor != nullptr)
         {
             setContentOwned(editor, true);
             setResizable(editor->isResizable(), false);
@@ -47,34 +171,16 @@ void PluginEditorWindow::closeButtonPressed()
 
 #if JUCE_WINDOWS
 #include <windows.h>
-
-static bool safeScanNextFile(juce::PluginDirectoryScanner* scanner, juce::String* outPluginBeingScanned)
-{
-    __try
-    {
-        return scanner->scanNextFile(true, *outPluginBeingScanned);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return false;
-    }
-}
-#else
-static bool safeScanNextFile(juce::PluginDirectoryScanner* scanner, juce::String* outPluginBeingScanned)
-{
-    try
-    {
-        return scanner->scanNextFile(true, *outPluginBeingScanned);
-    }
-    catch (...)
-    {
-        return false;
-    }
-}
 #endif
 
+// Plugin files are probed in a disposable child process (see scanPlugins and
+// the --scan-plugin mode in main.cpp); in-process scanning is not used.
+
 //==============================================================================
-VstHostManager::VstHostManager()
+VstHostManager::VstHostManager(juce::File directory)
+    : configDirectory(directory == juce::File()
+        ? juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio")
+        : directory)
 {
     juce::addDefaultFormatsToManager (formatManager);
     loadConfig();
@@ -85,6 +191,7 @@ VstHostManager::~VstHostManager()
     shouldCancelScan.store(true);
     if (scanThread.joinable())
         scanThread.join();
+    if (scanResultReady.load()) handleAsyncUpdate();
     cancelPendingUpdate();
     closePluginEditor();
     unloadAllPlugins();
@@ -92,34 +199,65 @@ VstHostManager::~VstHostManager()
 
 void VstHostManager::requestClosePluginEditor()
 {
-    closeEditorRequested = true;
+    closeEditorRequested.store(true);
     triggerAsyncUpdate();
 }
 
 void VstHostManager::handleAsyncUpdate()
 {
-    if (closeEditorRequested)
+    if (closeEditorRequested.exchange(false))
     {
-        closeEditorRequested = false;
         closePluginEditor();
     }
 
     if (scanResultReady.exchange(false))
     {
+        const bool finished = scanComplete.exchange(false);
         juce::Array<juce::PluginDescription> results;
+        juce::StringArray failuresSoFar;
         {
             const juce::ScopedLock sl(scanResultLock);
             results.swapWith(pendingScanResults);
+            failuresSoFar = scanFailedFiles;
         }
         for (const auto& description : results)
             knownPluginList.addType(description);
+        for (const auto& path : failuresSoFar)
+            blockedPluginPaths.addIfNotAlreadyThere(path);
+        if (!failuresSoFar.isEmpty()) saveBlacklistFile();
+        if (!results.isEmpty())
+            saveConfig(); // incremental: scan progress survives a crash
+
+        if (finished)
         {
-            const juce::ScopedLock sl(scanStatusLock);
-            currentScanningPlugin.clear();
+            isScanningFlag.store(false);
+            juce::StringArray failures, succeeded;
+            {
+                const juce::ScopedLock sl(scanResultLock);
+                failures.swapWith(scanFailedFiles);
+                succeeded.swapWith(scanSucceededFiles);
+            }
+            // Only a successful probe unblocks that file; unrelated scans never
+            // remove crash protection for plugins they did not inspect.
+            for (const auto& path : succeeded)
+            {
+                blockedPluginPaths.removeString(path);
+                for (const auto& desc : knownPluginList.getTypes())
+                    if (desc.fileOrIdentifier == path)
+                        blockedPluginIdentifiers.removeString(desc.createIdentifierString());
+            }
+            blockedPluginPaths.addArray(failures);
+            blockedPluginPaths.removeDuplicates(false);
+            saveBlacklistFile();
+            saveConfig();
+            {
+                const juce::ScopedLock sl(scanStatusLock);
+                currentScanningPlugin = (shouldCancelScan.load() ? tr("Scan cancelled") : tr("Scan complete"))
+                    + " · " + juce::String(knownPluginList.getNumTypes()) + " " + tr("plugins")
+                    + " · " + juce::String(failures.size()) + " " + tr("failed");
+            }
+            listeners.call([](Listener& l) { l.pluginListChanged(); });
         }
-        isScanningFlag.store(false);
-        saveConfig();
-        listeners.call([](Listener& l) { l.pluginListChanged(); });
     }
 }
 
@@ -173,7 +311,7 @@ void VstHostManager::resetCustomSearchPaths()
 
 void VstHostManager::saveConfig()
 {
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
+    auto dir = configDirectory;
     dir.createDirectory();
 
     // 1. Save search paths
@@ -200,7 +338,7 @@ void VstHostManager::saveConfig()
 
 void VstHostManager::loadConfig()
 {
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
+    auto dir = configDirectory;
     auto file = dir.getChildFile("vst_paths.xml");
     if (file.existsAsFile())
     {
@@ -228,124 +366,185 @@ void VstHostManager::loadConfig()
             listeners.call([](Listener& l) { l.pluginListChanged(); });
         }
     }
+
+    readLoadGuardState();
 }
 
-void VstHostManager::scanPlugins(const juce::StringArray& extraPaths)
+void VstHostManager::scanPlugins(const juce::StringArray& extraPaths, bool retryFailed)
 {
-    if (isScanningFlag.load())
-        return;
-
-    isScanningFlag.store(true);
-
-    auto deadMansPedal = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                             .getChildFile("HarmonizerStudio").getChildFile("vst_pedal.txt");
-    deadMansPedal.getParentDirectory().createDirectory();
-
-    shouldCancelScan.store(false);
-    if (scanThread.joinable())
-        scanThread.join();
-
-    auto paths = customSearchPaths;
-    auto knownXml = knownPluginList.createXml();
-    scanThread = std::thread([this, extraPaths, deadMansPedal, paths, knownXml = std::move(knownXml)]() mutable {
-        juce::KnownPluginList scannedPlugins;
-        if (knownXml != nullptr)
-            scannedPlugins.recreateFromXml(*knownXml);
-        juce::AudioPluginFormatManager scanFormats;
-        juce::addDefaultFormatsToManager(scanFormats);
-        juce::FileSearchPath searchPath;
-        for (const auto& p : getDefaultSearchPaths())
-        {
-            juce::File f(p);
-            if (f.isDirectory())
-                searchPath.add(f);
-        }
-        for (const auto& p : paths)
-        {
-            juce::File f(p);
-            if (f.isDirectory())
-                searchPath.add(f);
-        }
-        for (const auto& p : extraPaths)
-        {
-            juce::File f(p);
-            if (f.isDirectory())
-                searchPath.add(f);
-        }
-
-        for (int i = 0; i < scanFormats.getNumFormats(); ++i)
-        {
-            if (shouldCancelScan.load()) break;
-            auto* format = scanFormats.getFormat(i);
-            if (format != nullptr)
-            {
-                juce::PluginDirectoryScanner scanner(scannedPlugins, *format, searchPath, true, deadMansPedal);
-                juce::String pluginBeingScanned;
-                while (!shouldCancelScan.load() && safeScanNextFile(&scanner, &pluginBeingScanned))
-                {
-                    const juce::ScopedLock sl(scanStatusLock);
-                    currentScanningPlugin = pluginBeingScanned;
-                }
-            }
-        }
-
-        if (deadMansPedal.existsAsFile())
-            deadMansPedal.deleteFile();
-
-        if (!shouldCancelScan.load())
-        {
-            {
-                const juce::ScopedLock sl(scanResultLock);
-                pendingScanResults = scannedPlugins.getTypes();
-            }
-            scanResultReady.store(true);
-            triggerAsyncUpdate();
-        }
-    });
+    auto paths = getDefaultSearchPaths();
+    paths.addArray(customSearchPaths);
+    paths.addArray(extraPaths);
+    startScan(paths, {}, retryFailed);
 }
 
 bool VstHostManager::scanSinglePluginFile(const juce::File& file)
 {
-    if (!file.exists()) return false;
-
-    bool anyFound = false;
-    for (int i = 0; i < formatManager.getNumFormats(); ++i)
-    {
-        auto* format = formatManager.getFormat(i);
-        if (format != nullptr && format->fileMightContainThisPluginType(file.getFullPathName()))
-        {
-            juce::OwnedArray<juce::PluginDescription> descriptions;
-            format->findAllTypesForFile(descriptions, file.getFullPathName());
-            for (auto* desc : descriptions)
-            {
-                if (desc != nullptr)
-                {
-                    knownPluginList.addType(*desc);
-                    anyFound = true;
-                }
-            }
-        }
-    }
-
-    if (anyFound)
-    {
-        saveConfig();
-        listeners.call([](Listener& l) { l.pluginListChanged(); });
-    }
-    return anyFound;
+    if (isScanning() || !file.exists() || !file.hasFileExtension("vst3")) return false;
+    startScan({}, file, true);
+    return true; // Completion and errors are reported through the scan status.
 }
 
-bool VstHostManager::loadPlugin(int trackId, const juce::PluginDescription& desc, double sampleRate, int samplesPerBlock)
+void VstHostManager::startScan(const juce::StringArray& paths, const juce::File& singleFile, bool retryFailed)
 {
+    if (isScanningFlag.exchange(true)) return;
+    shouldCancelScan.store(false);
+    if (scanThread.joinable()) scanThread.join();
+    const auto known = knownPluginList.getTypes();
+    auto blockedPaths = blockedPluginPaths;
+    for (const auto& desc : known)
+        if (blockedPluginIdentifiers.contains(desc.createIdentifierString()))
+            blockedPaths.addIfNotAlreadyThere(desc.fileOrIdentifier);
+    {
+        const juce::ScopedLock sl(scanStatusLock);
+        currentScanningPlugin = tr("Finding VST3 plugins...");
+    }
+    scanThread = std::thread([this, paths, singleFile, retryFailed, known, blockedPaths] {
+        juce::Array<juce::File> files;
+        // Stop at bundle directories: probing their inner binaries a second time
+        // creates duplicate entries and non-portable saved identifiers.
+        std::function<void(const juce::File&)> collect = [&](const juce::File& folder) {
+            if (shouldCancelScan.load()) return;
+            if (folder.hasFileExtension("vst3")) { files.addIfNotAlreadyThere(folder); return; }
+            for (const auto& child : folder.findChildFiles(juce::File::findFilesAndDirectories, false))
+            {
+                if (shouldCancelScan.load()) break;
+                if (child.hasFileExtension("vst3")) files.addIfNotAlreadyThere(child);
+                else if (child.isDirectory() && !child.isSymbolicLink()) collect(child);
+            }
+        };
+        if (singleFile != juce::File()) files.add(singleFile);
+        else
+        {
+            for (const auto& path : paths) if (juce::File(path).isDirectory()) collect(juce::File(path));
+            if (retryFailed)
+                for (const auto& path : blockedPaths)
+                    if (juce::File(path).exists()) files.addIfNotAlreadyThere(juce::File(path));
+        }
+        const auto exe = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+        for (int i = 0; i < files.size() && !shouldCancelScan.load(); ++i)
+        {
+            const auto& file = files.getReference(i);
+            const auto path = file.getFullPathName();
+            if (singleFile == juce::File())
+            {
+                if (blockedPaths.contains(path) && !retryFailed) continue;
+                const bool unchanged = std::any_of(known.begin(), known.end(), [&](const auto& desc) {
+                    return desc.fileOrIdentifier == path && desc.lastFileModTime == file.getLastModificationTime();
+                });
+                if (unchanged && !blockedPaths.contains(path)) continue;
+            }
+            {
+                const juce::ScopedLock sl(scanStatusLock);
+                currentScanningPlugin = juce::String(i + 1) + "/" + juce::String(files.size()) + "  " + file.getFileName();
+            }
+            juce::TemporaryFile result(".xml");
+            juce::ChildProcess child;
+            const auto command = "\"" + exe.getFullPathName() + "\" --scan-plugin=\"" + path
+                + "\" --result=\"" + result.getFile().getFullPathName() + "\"";
+            if (!child.start(command))
+            {
+                const juce::ScopedLock sl(scanResultLock);
+                scanFailedFiles.addIfNotAlreadyThere(path);
+                continue;
+            }
+            const auto deadline = juce::Time::getMillisecondCounterHiRes() + 60000.0;
+            while (child.isRunning() && !shouldCancelScan.load()
+                   && juce::Time::getMillisecondCounterHiRes() < deadline)
+                child.waitForProcessToFinish(100);
+            const bool timedOut = child.isRunning();
+            if (timedOut) { child.kill(); child.waitForProcessToFinish(1000); }
+            if (shouldCancelScan.load()) break;
+            auto xml = juce::parseXML(result.getFile());
+            juce::Array<juce::PluginDescription> found;
+            if (!timedOut && child.getExitCode() == 0 && xml && xml->hasTagName("ScanResult")
+                && xml->getStringAttribute("path") == path)
+                for (auto* elem : xml->getChildIterator())
+                {
+                    juce::PluginDescription desc;
+                    if (desc.loadFromXml(*elem)) found.add(desc);
+                }
+            {
+                const juce::ScopedLock sl(scanResultLock);
+                if (found.isEmpty()) scanFailedFiles.addIfNotAlreadyThere(path);
+                else
+                {
+                    scanSucceededFiles.addIfNotAlreadyThere(path);
+                    pendingScanResults.addArray(found);
+                }
+            }
+            scanResultReady.store(true);
+            triggerAsyncUpdate();
+        }
+        scanComplete.store(true);
+        scanResultReady.store(true);
+        triggerAsyncUpdate();
+    });
+}
+
+bool VstHostManager::clearAllPlugins()
+{
+    if (isScanning()) return false;
+    // The discovery cache is independent of instruments already in a project.
+    knownPluginList.clear();
+    saveConfig();
+    listeners.call([](Listener& l) { l.pluginListChanged(); });
+    return true;
+}
+
+juce::Array<juce::PluginDescription> VstHostManager::getInstrumentTypes() const
+{
+    juce::Array<juce::PluginDescription> result;
+    for (const auto& desc : knownPluginList.getTypes())
+        if (desc.isInstrument) result.add(desc);
+    return result;
+}
+
+bool VstHostManager::loadPlugin(int trackId, const juce::PluginDescription& desc, double sampleRate, int samplesPerBlock, const juce::MemoryBlock& state)
+{
+    lastLoadError.clear();
+    if (!std::isfinite(sampleRate) || sampleRate <= 0.0 || samplesPerBlock <= 0
+        || samplesPerBlock > maxSupportedBlockSize || state.getSize() > 128u * 1024u * 1024u)
+    {
+        lastLoadError = tr("Invalid audio configuration or plugin state.");
+        return false;
+    }
     if (trackId <= 0)
         return false;
 
+    const auto identifier = desc.createIdentifierString();
+    if (isPluginBlocked(desc))
+    {
+        lastLoadError = tr("This plugin previously crashed. Repair it, then use Retry Failed in VST3 settings.");
+        VstHostManager::debugLog("loadPlugin REFUSED '" + desc.name + "' (blacklisted: crashed the app during a previous load or scan)");
+        return false;
+    }
+
+    writeLoadGuard(identifier, desc.fileOrIdentifier);
     juce::String errorMessage;
-    auto instance = formatManager.createPluginInstance(desc, sampleRate, samplesPerBlock, errorMessage);
+    const juce::ScopeGuard clearGuard { [this] { clearLoadGuard(); } };
+    std::unique_ptr<juce::AudioPluginInstance> instance;
+    try { instance = formatManager.createPluginInstance(desc, sampleRate, samplesPerBlock, errorMessage); }
+    catch (...)
+    {
+        errorMessage = tr("The plugin threw an exception while loading.");
+        blockedPluginIdentifiers.addIfNotAlreadyThere(identifier);
+        blockedPluginPaths.addIfNotAlreadyThere(desc.fileOrIdentifier);
+    }
 
     if (instance == nullptr)
     {
+        lastLoadError = errorMessage.isNotEmpty() ? errorMessage : tr("Plugin could not be loaded.");
         juce::Logger::writeToLog("Failed to load plugin: " + errorMessage);
+        VstHostManager::debugLog("loadPlugin FAILED for '" + desc.name + "' track " + juce::String(trackId) + ": " + errorMessage);
+        return false;
+    }
+    // VST3 instruments may start with all buses disabled. Activate the main
+    // output before preparation, otherwise a successful load can remain silent.
+    auto* mainOutput = instance->getBus(false, 0);
+    if (mainOutput == nullptr || !mainOutput->enable(true))
+    {
+        lastLoadError = tr("The instrument has no usable audio output.");
         return false;
     }
 
@@ -357,14 +556,28 @@ bool VstHostManager::loadPlugin(int trackId, const juce::PluginDescription& desc
         || samplesPerBlock > maxSupportedBlockSize || !std::isfinite(sampleRate)
         || sampleRate <= 0.0)
     {
+        lastLoadError = tr("Unsupported plugin channel count.");
         juce::Logger::writeToLog("Unsupported plugin channel count or playback configuration: " + desc.name);
         return false;
     }
 
     auto replacement = std::make_unique<PluginSlot>();
     replacement->identifier = desc.createIdentifierString();
+    replacement->descriptionXml = desc.createXml()->toString();
     replacement->processBuffer.setSize(requiredChannels, (std::max)(2048, samplesPerBlock));
-    instance->prepareToPlay(sampleRate, samplesPerBlock);
+    try
+    {
+        instance->setRateAndBufferSizeDetails(sampleRate, samplesPerBlock);
+        instance->prepareToPlay(sampleRate, samplesPerBlock);
+        if (state.getSize() > 0) instance->setStateInformation(state.getData(), (int)state.getSize());
+    }
+    catch (...)
+    {
+        blockedPluginIdentifiers.addIfNotAlreadyThere(identifier);
+        blockedPluginPaths.addIfNotAlreadyThere(desc.fileOrIdentifier);
+        lastLoadError = tr("The plugin could not prepare or restore its sound. The previous instrument is unchanged.");
+        return false;
+    }
     replacement->instance = std::move(instance);
 
     if (editorTrackId == trackId)
@@ -390,7 +603,7 @@ bool VstHostManager::loadPlugin(int trackId, const juce::PluginDescription& desc
     return true;
 }
 
-bool VstHostManager::loadPlugin(int trackId, const juce::PluginDescription& desc)
+bool VstHostManager::loadPlugin(int trackId, const juce::PluginDescription& desc, const juce::MemoryBlock& state)
 {
     double sampleRate;
     int samplesPerBlock;
@@ -399,7 +612,7 @@ bool VstHostManager::loadPlugin(int trackId, const juce::PluginDescription& desc
         sampleRate = currentSampleRate;
         samplesPerBlock = currentBlockSize;
     }
-    return loadPlugin(trackId, desc, sampleRate, samplesPerBlock);
+    return loadPlugin(trackId, desc, sampleRate, samplesPerBlock, state);
 }
 
 bool VstHostManager::loadPluginByName(int trackId, const juce::String& name)
@@ -510,6 +723,13 @@ juce::String VstHostManager::getLoadedPluginIdentifier(int trackId) const
     return {};
 }
 
+juce::String VstHostManager::getLoadedPluginDescription(int trackId) const
+{
+    const juce::SpinLock::ScopedLockType sl(pluginLock);
+    if (auto it = plugins.find(trackId); it != plugins.end()) return it->second->descriptionXml;
+    return {};
+}
+
 void VstHostManager::openPluginEditor(int trackId)
 {
     juce::AudioPluginInstance* instance = nullptr;
@@ -523,10 +743,25 @@ void VstHostManager::openPluginEditor(int trackId)
     if (editorWindow == nullptr || editorTrackId != trackId)
     {
         closePluginEditor();
+        const auto description = instance->getPluginDescription();
+        writeLoadGuard(getLoadedPluginIdentifier(trackId), description.fileOrIdentifier);
+        const juce::ScopeGuard clearGuard { [this] { clearLoadGuard(); } };
         editorTrackId = trackId;
-        editorWindow = std::make_unique<PluginEditorWindow>(instance, instance->getName(), [this]() {
-            requestClosePluginEditor();
-        });
+        try
+        {
+            editorWindow = std::make_unique<PluginEditorWindow>(instance, instance->getName(), [this]() {
+                requestClosePluginEditor();
+            });
+        }
+        catch (...)
+        {
+            editorTrackId = -1;
+            blockedPluginIdentifiers.addIfNotAlreadyThere(getLoadedPluginIdentifier(trackId));
+            blockedPluginPaths.addIfNotAlreadyThere(description.fileOrIdentifier);
+            lastLoadError = tr("The plugin editor failed. This plugin has been blocked for future loads.");
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, tr("VST Load Failed"), lastLoadError);
+            listeners.call([](Listener& l) { l.pluginListChanged(); });
+        }
     }
     else
     {
@@ -536,9 +771,14 @@ void VstHostManager::openPluginEditor(int trackId)
 
 void VstHostManager::closePluginEditor()
 {
+    closeEditorRequested.store(false);
     if (editorWindow != nullptr)
     {
+        const int closedTrackId = editorTrackId;
         editorWindow.reset();
+        editorTrackId = -1;
+        if (closedTrackId >= 0)
+            listeners.call([closedTrackId](Listener& l) { l.pluginEditorClosed(closedTrackId); });
     }
     editorTrackId = -1;
 }
@@ -594,6 +834,16 @@ void VstHostManager::processBlock(int trackId, juce::AudioBuffer<float>& buffer,
     if (buffer.getNumChannels() >= requiredChannels)
     {
         instance.processBlock(buffer, combinedMidi);
+        const int outputChannels = instance.getTotalNumOutputChannels();
+        if (outputChannels <= 0)
+        {
+            buffer.clear();
+        }
+        else if (outputChannels < buffer.getNumChannels())
+        {
+            for (int channel = outputChannels; channel < buffer.getNumChannels(); ++channel)
+                buffer.copyFrom(channel, 0, buffer, outputChannels - 1, 0, buffer.getNumSamples());
+        }
         return;
     }
 

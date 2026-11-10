@@ -5,6 +5,7 @@
 #include <memory>
 #include <map>
 #include <vector>
+#include <thread>
 
 namespace Harmonizer
 {
@@ -17,7 +18,6 @@ public:
     void closeButtonPressed() override;
 
 private:
-    juce::AudioPluginInstance* activePlugin = nullptr;
     std::function<void()> onCloseCallback;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginEditorWindow)
 };
@@ -25,7 +25,7 @@ private:
 class VstHostManager : private juce::AsyncUpdater
 {
 public:
-    VstHostManager();
+    explicit VstHostManager(juce::File configDirectory = {});
     ~VstHostManager();
 
     class Listener
@@ -34,17 +34,23 @@ public:
         virtual ~Listener() = default;
         virtual void pluginListChanged() {}
         virtual void loadedPluginChanged(const juce::String& name) {}
+        virtual void pluginEditorClosed(int /*trackId*/) {}
     };
 
     void addListener(Listener* l)       { listeners.add(l); }
     void removeListener(Listener* l)    { listeners.remove(l); }
 
-    void scanPlugins(const juce::StringArray& extraPaths = {});
+    void scanPlugins(const juce::StringArray& extraPaths = {}, bool retryFailed = false);
+    void cancelScan() { shouldCancelScan.store(true); }
+    bool hasBlockedPlugins() const { return !blockedPluginIdentifiers.isEmpty() || !blockedPluginPaths.isEmpty(); }
     bool scanSinglePluginFile(const juce::File& file);
+    bool clearAllPlugins();
     const juce::KnownPluginList& getPluginList() const { return knownPluginList; }
+    juce::Array<juce::PluginDescription> getInstrumentTypes() const;
+    juce::String getLastLoadError() const { return lastLoadError; }
 
-    bool loadPlugin(int trackId, const juce::PluginDescription& desc, double sampleRate, int samplesPerBlock);
-    bool loadPlugin(int trackId, const juce::PluginDescription& desc);
+    bool loadPlugin(int trackId, const juce::PluginDescription& desc, double sampleRate, int samplesPerBlock, const juce::MemoryBlock& state = {});
+    bool loadPlugin(int trackId, const juce::PluginDescription& desc, const juce::MemoryBlock& state = {});
     bool loadPluginByName(int trackId, const juce::String& name);
     void unloadPlugin(int trackId);
     void unloadAllPlugins();
@@ -56,6 +62,7 @@ public:
     bool hasLoadedPlugin(int trackId) const;
     juce::String getLoadedPluginName(int trackId) const;
     juce::String getLoadedPluginIdentifier(int trackId) const;
+    juce::String getLoadedPluginDescription(int trackId) const;
 
     void openPluginEditor(int trackId);
     void closePluginEditor();
@@ -82,18 +89,43 @@ public:
     void saveConfig();
     void loadConfig();
 
+    // Temporary diagnostic logging to file (release builds have no console)
+    static void debugLog(const juce::String& message);
+
+    // Load guard: a plugin that killed the process mid-load is refused next time
+    bool isPluginBlocked(const juce::String& identifier) const { return blockedPluginIdentifiers.contains(identifier); }
+    bool isPluginBlocked(const juce::PluginDescription& description) const
+    {
+        return isPluginBlocked(description.createIdentifierString())
+            || blockedPluginPaths.contains(description.fileOrIdentifier);
+    }
+    juce::String getBlockedPluginReport() const { return blockedPluginPaths.joinIntoString("\n"); }
+
 private:
+    friend int runVstSelfTests(const juce::String&);
     void handleAsyncUpdate() override;
+    void startScan(const juce::StringArray& paths, const juce::File& singleFile, bool retryFailed);
     void requestClosePluginEditor();
+
+    juce::File loadGuardFile() const;
+    void writeLoadGuard(const juce::String& identifier, const juce::String& filePath);
+    void clearLoadGuard();
+    void readLoadGuardState();
+    void saveBlacklistFile();
 
     struct PluginSlot
     {
         std::unique_ptr<juce::AudioPluginInstance> instance;
         juce::AudioBuffer<float> processBuffer;
         juce::String identifier;
+        juce::String descriptionXml;
     };
 
+    juce::File configDirectory;
+    juce::String lastLoadError;
     juce::StringArray customSearchPaths;
+    juce::StringArray blockedPluginIdentifiers;
+    juce::StringArray blockedPluginPaths;
     juce::AudioPluginFormatManager formatManager;
     juce::KnownPluginList knownPluginList;
     std::map<int, std::unique_ptr<PluginSlot>> plugins;
@@ -102,13 +134,16 @@ private:
 
     std::atomic<bool> isScanningFlag { false };
     std::atomic<bool> scanResultReady { false };
+    std::atomic<bool> scanComplete { false };
     std::atomic<bool> shouldCancelScan { false };
     std::thread scanThread;
     juce::String currentScanningPlugin;
     mutable juce::CriticalSection scanStatusLock;
     juce::Array<juce::PluginDescription> pendingScanResults;
+    juce::StringArray scanSucceededFiles;
+    juce::StringArray scanFailedFiles; // guarded by scanResultLock
     juce::CriticalSection scanResultLock;
-    bool closeEditorRequested = false;
+    std::atomic<bool> closeEditorRequested { false };
 
     std::map<int, juce::MidiBuffer> pendingLiveMidi;
     juce::CriticalSection midiLock;

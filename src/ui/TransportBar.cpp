@@ -7,8 +7,8 @@
 namespace Harmonizer
 {
 
-TransportBar::TransportBar(MidiModel& model, AudioEngine& engine, std::function<void()> onOpenPrefs, TrackModel* tm)
-    : midiModel(model), audioEngine(engine), trackModel(tm), openPreferencesCallback(onOpenPrefs)
+TransportBar::TransportBar(MidiModel& model, AudioEngine& engine, TrackModel* tm)
+    : midiModel(model), audioEngine(engine), trackModel(tm)
 {
     midiModel.addListener(this);
     audioEngine.addPlayheadListener(this);
@@ -210,7 +210,10 @@ void TransportBar::updateTimecodeStrings(double beat)
     std::snprintf(buf1, sizeof(buf1), "%03d . %02d . %02d . %03d", bar, subBeat, sixteenth, tick);
     currentBarBeatTimecode = buf1;
 
-    double totalSecs = (beat / std::max(20.0, midiModel.getBpm())) * 60.0;
+    double fallbackBpm = std::max(20.0, midiModel.getBpm());
+    double totalSecs = trackModel != nullptr
+        ? trackModel->getSecondsBetweenBeats(0.0, std::max(0.0, beat), fallbackBpm)
+        : (std::max(0.0, beat) / fallbackBpm) * 60.0;
     int hours = (int)(totalSecs / 3600.0);
     int mins = (int)(std::fmod(totalSecs, 3600.0) / 60.0);
     int secs = (int)std::fmod(totalSecs, 60.0);
@@ -293,7 +296,11 @@ void TransportBar::resized()
 
 void TransportBar::mouseDown(const juce::MouseEvent& e)
 {
-    if (e.eventComponent == &lblTimeSig || lblTimeSig.getBounds().contains(e.getPosition()))
+    if (e.eventComponent == &lblBpm || lblBpm.getBounds().contains(e.getPosition()))
+    {
+        dragStartBpm = midiModel.getBpm();
+    }
+    else if (e.eventComponent == &lblTimeSig || lblTimeSig.getBounds().contains(e.getPosition()))
     {
         showTimeSigPopup();
     }
@@ -303,10 +310,10 @@ void TransportBar::mouseDrag(const juce::MouseEvent& e)
 {
     if (e.eventComponent == &lblBpm || lblBpm.getBounds().contains(e.getPosition()))
     {
-        // Dragging vertically adjusts BPM
+        // Dragging vertically adjusts BPM relative to mouseDown start BPM
         double delta = -e.getDistanceFromDragStartY() * 0.1;
         double current = midiModel.getBpm();
-        double newBpm = std::clamp(std::round(current + delta), 20.0, 400.0);
+        double newBpm = std::clamp(std::round(dragStartBpm + delta), 20.0, 400.0);
         if (std::abs(newBpm - current) >= 1.0)
             midiModel.setBpm(newBpm);
     }

@@ -9,6 +9,8 @@
 namespace Harmonizer
 {
 
+GlobalTrackOverviewLane::OverviewClipboardItem GlobalTrackOverviewLane::overviewClipboard;
+
 GlobalTrackOverviewLane::GlobalTrackOverviewLane(TrackModel& tm, MidiModel& mm, juce::UndoManager& um, AudioEngine* ae)
     : trackModel(tm), midiModel(mm), undoManager(um), audioEngine(ae)
 {

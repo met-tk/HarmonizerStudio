@@ -41,8 +41,6 @@ public:
     void cancelSecondaryDominantPlacement();
     bool isSecondaryDominantPlacementActive() const { return !placementNotes.empty(); }
 
-    void setZoomAndScroll(double pixelsPerBeat, double scrollOffsetBeats, float noteHeight, int minVisiblePitch);
-
     // Zooming helpers (support pivoting around mouse position)
     void zoomHorizontal(float factor, int mouseCanvasX = -1);
     void zoomVertical(float factor, int mouseCanvasY = -1);
@@ -96,7 +94,6 @@ private:
     double timelineExtentBeats = 1024.0;
     double scrollOffsetBeats = 0.0;
     float noteHeight = 16.0f;
-    int minPitch = 0;
 
     enum class DragMode
     {
@@ -273,9 +270,9 @@ private:
     AudioEngine& audioEngine;
     juce::UndoManager& undoManager;
 
-    class TimelineRuler* ruler = nullptr;
-    class PianoKeyboardComponent* keyboard = nullptr;
-    class VelocityLaneComponent* velocityLane = nullptr;
+    std::unique_ptr<class TimelineRuler> ruler;
+    std::unique_ptr<class PianoKeyboardComponent> keyboard;
+    std::unique_ptr<class VelocityLaneComponent> velocityLane;
     std::unique_ptr<GlobalTrackOverviewLane> overviewLane;
 
     class PianoRollViewport : public juce::Viewport

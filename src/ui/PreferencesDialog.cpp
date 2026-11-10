@@ -357,37 +357,57 @@ PreferencesComponent::VstTab::VstTab(VstHostManager& host)
 
     btnRescan.setButtonText(tr("Scan for VST3 Plugins"));
     btnRescan.onClick = [this]() {
-        btnRescan.setEnabled(false);
-        btnRescan.setButtonText(tr("Scanning VST3..."));
-        vstManager.scanPlugins();
+        if (vstManager.isScanning()) vstManager.cancelScan();
+        else vstManager.scanPlugins();
+        timerCallback();
     };
     addAndMakeVisible(btnRescan);
 
     btnImportSingleFile.setButtonText(tr("+ Import .vst3 File Directly..."));
     btnImportSingleFile.onClick = [this]() {
         juce::FileChooser chooser(tr("Select VST3 Plugin (.vst3)"), juce::File(), "*.vst3");
-        if (chooser.browseForFileToOpen())
+        if (chooser.showDialog(juce::FileBrowserComponent::openMode
+            | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectDirectories, nullptr))
         {
             auto f = chooser.getResult();
             if (f.exists())
             {
-                bool ok = vstManager.scanSinglePluginFile(f);
-                if (ok)
-                {
-                    pluginListBox.updateContent();
-                    pluginListBox.repaint();
-                    juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::InfoIcon,
-                        tr("VST3 Import"), tr("Successfully imported: ") + f.getFileName());
-                }
-                else
-                {
+                if (!vstManager.scanSinglePluginFile(f))
                     juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
                         tr("VST3 Import Failed"), tr("Could not recognize plugin file: ") + f.getFileName());
-                }
+                timerCallback();
             }
         }
     };
     addAndMakeVisible(btnImportSingleFile);
+
+    btnClearPlugins.setButtonText(tr("Clear Scan Cache"));
+    btnClearPlugins.onClick = [this]() {
+        if (vstManager.getPluginList().getNumTypes() == 0)
+            return;
+        juce::AlertWindow::showOkCancelBox(juce::AlertWindow::WarningIcon,
+            tr("Clear Plugin List"),
+            tr("Clear the scan cache? Loaded instruments and saved project sounds will be kept."),
+            tr("Clear"), tr("Cancel"),
+            nullptr,
+            juce::ModalCallbackFunction::create([safeThis = juce::Component::SafePointer<VstTab>(this)](int result) {
+                if (safeThis != nullptr && result != 0 && safeThis->vstManager.clearAllPlugins())
+                {
+                    safeThis->pluginListBox.updateContent();
+                    safeThis->pluginListBox.repaint();
+                }
+            }));
+    };
+    btnClearPlugins.setEnabled(!vstManager.isScanning());
+    addAndMakeVisible(btnClearPlugins);
+    btnRetryFailed.setButtonText(tr("Retry Failed"));
+    btnRetryFailed.onClick = [this] { vstManager.scanPlugins({}, true); timerCallback(); };
+    addAndMakeVisible(btnRetryFailed);
+    scanStatus.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
+    scanStatus.setFont(CubaseTheme::getFont(12.0f));
+    addAndMakeVisible(scanStatus);
+    startTimer(200);
+    timerCallback();
 
     pluginListBox.setModel(&listModel);
     pluginListBox.setRowHeight(28);
@@ -403,10 +423,22 @@ PreferencesComponent::VstTab::~VstTab()
 
 void PreferencesComponent::VstTab::pluginListChanged()
 {
-    btnRescan.setEnabled(true);
-    btnRescan.setButtonText(tr("Scan for VST3 Plugins"));
+    timerCallback();
     pluginListBox.updateContent();
     pluginListBox.repaint();
+}
+
+void PreferencesComponent::VstTab::timerCallback()
+{
+    const bool scanning = vstManager.isScanning();
+    btnRescan.setButtonText(tr(scanning ? "Cancel Scan" : "Scan for VST3 Plugins"));
+    btnImportSingleFile.setEnabled(!scanning);
+    btnClearPlugins.setEnabled(!scanning);
+    btnRetryFailed.setEnabled(!scanning && vstManager.hasBlockedPlugins());
+    btnRetryFailed.setTooltip(tr("Repair or reinstall blocked plugins before retrying. Ordinary scans skip them.")
+        + "\n" + vstManager.getBlockedPluginReport());
+    scanStatus.setText(vstManager.getScanStatusText(), juce::dontSendNotification);
+    scanStatus.setTooltip(vstManager.getScanStatusText() + "\n" + vstManager.getBlockedPluginReport());
 }
 
 void PreferencesComponent::VstTab::themeChanged()
@@ -457,12 +489,19 @@ void PreferencesComponent::VstTab::resized()
     area.removeFromTop(16);
 
     // Section 2: Plugins Header & Scan Buttons
+    area.removeFromTop(22);
     auto scanRow = area.removeFromTop(32);
-    btnRescan.setBounds(scanRow.removeFromRight(180));
+    btnRescan.setBounds(scanRow.removeFromRight(170));
     scanRow.removeFromRight(8);
-    btnImportSingleFile.setBounds(scanRow.removeFromRight(200));
+    btnImportSingleFile.setBounds(scanRow.removeFromRight(195));
+    scanRow.removeFromRight(8);
+    btnClearPlugins.setBounds(scanRow.removeFromRight(130));
 
-    area.removeFromTop(8);
+    area.removeFromTop(6);
+    auto statusRow = area.removeFromTop(28);
+    btnRetryFailed.setBounds(statusRow.removeFromRight(130));
+    scanStatus.setBounds(statusRow);
+    area.removeFromTop(6);
     pluginListBox.setBounds(area);
 }
 
@@ -500,11 +539,14 @@ void PreferencesComponent::VstTab::PluginListModel::paintListBoxItem(int rowNumb
         g.fillRect(0, 0, width, height);
     }
 
-    if (auto* desc = vst.getPluginList().getType(rowNumber))
+    const auto& types = vst.getPluginList().getTypes();
+    if (rowNumber >= 0 && rowNumber < types.size())
     {
+        const auto& desc = types.getReference(rowNumber);
         g.setColour(rowIsSelected ? juce::Colours::white : CubaseTheme::textPrimary());
         g.setFont(CubaseTheme::getFont(12.5f, false));
-        g.drawText(desc->name + " (" + desc->manufacturerName + ") - " + desc->pluginFormatName,
+        g.drawText(desc.name + " (" + desc.manufacturerName + ") - " + tr(desc.isInstrument ? "Instrument" : "Effect")
+                   + (vst.isPluginBlocked(desc) ? " [" + tr("Blocked") + "]" : juce::String()),
                    10, 0, width - 20, height, juce::Justification::centredLeft, true);
     }
 }
@@ -610,11 +652,11 @@ PreferencesComponent::ShortcutsTab::ShortcutsTab()
     KeyCommandManager::getInstance().addListener(this);
 
     categoryCombo.addItem(tr("All Categories"), 1);
-    categoryCombo.addItem(tr("Edit"), 2);
-    categoryCombo.addItem(tr("1: Select") + " (Tools)", 3);
-    categoryCombo.addItem(tr("Transport"), 4);
-    categoryCombo.addItem(tr("Zoom +") + " (View)", 5);
-    categoryCombo.addItem(tr("Harmony Editing"), 6);
+    categoryCombo.addItem(KeyCommandManager::getCategoryName(CommandCategory::Edit), 2);
+    categoryCombo.addItem(KeyCommandManager::getCategoryName(CommandCategory::Tools), 3);
+    categoryCombo.addItem(KeyCommandManager::getCategoryName(CommandCategory::Transport), 4);
+    categoryCombo.addItem(KeyCommandManager::getCategoryName(CommandCategory::ViewZoom), 5);
+    categoryCombo.addItem(KeyCommandManager::getCategoryName(CommandCategory::Harmony), 6);
     categoryCombo.setSelectedId(1, juce::dontSendNotification);
     categoryCombo.onChange = [this]() { updateFilter(); };
     addAndMakeVisible(categoryCombo);
@@ -1175,45 +1217,6 @@ void PreferencesComponent::ThemeTab::pickColor(const juce::String& title, const 
 void PreferencesComponent::ThemeTab::paint(juce::Graphics& g)
 {
     g.fillAll(CubaseTheme::bgPanel());
-
-    auto area = getLocalBounds().reduced(20, 12);
-    area.removeFromTop(18 + 4 + 30 + 8 + 30 + 8);
-    const auto preview = area.removeFromTop(58);
-    g.setColour(CubaseTheme::bgDeep());
-    g.fillRoundedRectangle(preview.toFloat(), 7.0f);
-    g.setColour(CubaseTheme::borderSubtle());
-    g.drawRoundedRectangle(preview.toFloat().reduced(0.5f), 7.0f, 1.0f);
-
-    auto content = preview.reduced(9);
-    auto sample = content.removeFromLeft(std::min(340, content.getWidth() * 54 / 100));
-    g.setColour(CubaseTheme::sidebarBackground());
-    g.fillRoundedRectangle(sample.toFloat(), 5.0f);
-    sample.reduce(5, 4);
-    g.setColour(CubaseTheme::bgPanel());
-    g.fillRoundedRectangle(sample.toFloat(), 4.0f);
-    g.setColour(CubaseTheme::moduleHeaderBackground());
-    g.fillRoundedRectangle(sample.toFloat().withHeight(18.0f), 4.0f);
-    g.setColour(CubaseTheme::textPrimary());
-    g.setFont(CubaseTheme::getFont(11.5f, true));
-    g.drawFittedText(presetCombo.getText(), sample.getX() + 10, sample.getY() + 3,
-                     sample.getWidth() - 20, 18, juce::Justification::centredLeft, 1);
-    g.setColour(CubaseTheme::textSecondary());
-    g.setFont(CubaseTheme::getFont(10.0f));
-    g.drawText("Harmonizer Studio", sample.getX() + 10, sample.getY() + 21,
-               sample.getWidth() - 20, 15, juce::Justification::centredLeft);
-
-    const juce::Colour accents[] = { CubaseTheme::accentBlue(), CubaseTheme::accentOrange(),
-                                     CubaseTheme::accentCyan(), CubaseTheme::accentGreen(),
-                                     CubaseTheme::accentPurple() };
-    const int chipWidth = std::min(36, std::max(12, (content.getWidth() - 32) / 5));
-    const int startX = content.getX() + (content.getWidth() - (5 * chipWidth + 4 * 8)) / 2;
-    for (int i = 0; i < 5; ++i)
-    {
-        g.setColour(accents[i]);
-        g.fillRoundedRectangle((float)(startX + i * (chipWidth + 8)),
-                               (float)content.getCentreY() - 13.0f,
-                               (float)chipWidth, 26.0f, 4.0f);
-    }
 }
 
 void PreferencesComponent::ThemeTab::resized()
@@ -1236,7 +1239,7 @@ void PreferencesComponent::ThemeTab::resized()
     btnOverwritePreset.setBounds(actions.removeFromLeft(actionWidth));
     actions.removeFromLeft(8);
     btnDeletePreset.setBounds(actions);
-    area.removeFromTop(8 + 58 + 12); // Live palette preview is painted behind this space.
+    area.removeFromTop(12);
 
     auto layoutRow = [&area](std::initializer_list<ThemeColourButton*> buttons) {
         auto row = area.removeFromTop(30);
@@ -1343,6 +1346,8 @@ void PreferencesComponent::LanguageTab::themeChanged()
 PreferencesComponent::GeneralTab::GeneralTab(AudioEngine& engine)
     : audioEngine(engine)
 {
+    audioEngine.getVstHostManager().addListener(this);
+
     lblMidiPartOpenTitle.setFont(CubaseTheme::getFont(13.0f, true));
     lblMidiPartOpenTitle.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
     addAndMakeVisible(lblMidiPartOpenTitle);
@@ -1369,8 +1374,128 @@ PreferencesComponent::GeneralTab::GeneralTab(AudioEngine& engine)
     lblPausePlayheadTip.setFont(CubaseTheme::getFont(11.0f, false));
     addAndMakeVisible(lblPausePlayheadTip);
 
+    lblDefaultInstTitle.setFont(CubaseTheme::getFont(13.0f, true));
+    lblDefaultInstTitle.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
+    addAndMakeVisible(lblDefaultInstTitle);
+
+    defaultInstCombo.onChange = [this]() {
+        const int id = defaultInstCombo.getSelectedId();
+        if (id == 0) return;
+        audioEngine.finishDefaultInstrumentConfiguration();
+        if (id <= 1)
+            GeneralSettings::getInstance().setDefaultVst({}, {});
+        else
+        {
+            const auto& types = audioEngine.getVstHostManager().getInstrumentTypes();
+            const int pluginIdx = id - 2;
+            if (pluginIdx >= 0 && pluginIdx < types.size())
+            {
+                const juce::PluginDescription desc(types.getReference(pluginIdx));
+                GeneralSettings::getInstance().setDefaultVst(desc.name, desc.createIdentifierString(), desc.createXml()->toString());
+            }
+        }
+        rebuildDefaultInstrumentCombo();
+    };
+    addAndMakeVisible(defaultInstCombo);
+
+    btnConfigureDefaultInst.onClick = [this]() {
+        const auto& types = audioEngine.getVstHostManager().getInstrumentTypes();
+        const int pluginIdx = defaultInstCombo.getSelectedId() - 2;
+        auto& settings = GeneralSettings::getInstance();
+        auto selected = pluginIdx >= 0 && pluginIdx < types.size()
+            ? std::optional<juce::PluginDescription>(types.getReference(pluginIdx))
+            : PluginPersistence::resolve(types, settings.getDefaultVstName(),
+                settings.getDefaultVstIdentifier(), settings.getDefaultVstDescription());
+        if (!selected) return;
+        auto* tm = audioEngine.getTrackModel();
+        if (tm == nullptr)
+            return;
+
+        // Configure on a real instrument track so the plugin joins the audio
+        // graph (audible) and its editor is fully functional.
+        Track* target = nullptr;
+        if (auto* active = tm->getTrackById(tm->getActiveTrackId());
+            active != nullptr && active->getType() == TrackType::Instrument)
+            target = active;
+        else
+            for (auto& t : tm->getTracks())
+                if (t->getType() == TrackType::Instrument)
+                {
+                    target = t.get();
+                    break;
+                }
+        if (target == nullptr)
+            target = tm->addTrack(tr("Instrument"), TrackType::Instrument);
+
+        const auto desc = *selected;
+        if (!audioEngine.configureDefaultInstrument(target->getId(), desc))
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                tr("VST Load Failed"), desc.name + "\n" + audioEngine.getVstHostManager().getLastLoadError());
+    };
+    addAndMakeVisible(btnConfigureDefaultInst);
+
+    lblDefaultInstTip.setFont(CubaseTheme::getFont(11.0f, false));
+    lblDefaultInstTip.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
+    addAndMakeVisible(lblDefaultInstTip);
+
     updateText();
     themeChanged();
+}
+
+PreferencesComponent::GeneralTab::~GeneralTab()
+{
+    audioEngine.getVstHostManager().removeListener(this);
+}
+
+void PreferencesComponent::GeneralTab::pluginListChanged()
+{
+    rebuildDefaultInstrumentCombo();
+}
+
+void PreferencesComponent::GeneralTab::pluginEditorClosed(int trackId)
+{
+    juce::ignoreUnused(trackId);
+    updateText();
+}
+
+void PreferencesComponent::GeneralTab::rebuildDefaultInstrumentCombo()
+{
+    auto& gs = GeneralSettings::getInstance();
+    const bool chinese = Localization::getInstance().getLanguage() == Language::SimplifiedChinese;
+    defaultInstCombo.clear(juce::dontSendNotification);
+    defaultInstCombo.addItem(chinese ? juce::String::fromUTF8(u8"内置乐器")
+                                     : juce::String("Built-in Instrument"), 1);
+    const auto& types = audioEngine.getVstHostManager().getInstrumentTypes();
+    int selectedId = gs.getDefaultVstName().isEmpty() ? 1 : 0;
+    for (int i = 0; i < types.size(); ++i)
+    {
+        const auto& desc = types.getReference(i);
+        const bool blocked = audioEngine.getVstHostManager().isPluginBlocked(desc);
+        defaultInstCombo.addItem(desc.name + " (" + desc.manufacturerName + ")"
+            + (blocked ? " [" + tr("Blocked") + "]" : juce::String()), i + 2);
+        defaultInstCombo.setItemEnabled(i + 2, !blocked);
+        if (selectedId == 0
+            && ((gs.getDefaultVstIdentifier().isNotEmpty() && desc.createIdentifierString() == gs.getDefaultVstIdentifier())
+                || (gs.getDefaultVstIdentifier().isEmpty() && desc.name.equalsIgnoreCase(gs.getDefaultVstName()))))
+            selectedId = i + 2;
+    }
+    if (selectedId == 0 && PluginPersistence::resolve(types, gs.getDefaultVstName(),
+        gs.getDefaultVstIdentifier(), gs.getDefaultVstDescription()))
+    {
+        selectedId = types.size() + 2;
+        defaultInstCombo.addItem(gs.getDefaultVstName() + " (" + tr("Saved") + ")", selectedId);
+    }
+    if (selectedId == 0)
+    {
+        defaultInstCombo.setTextWhenNothingSelected(gs.getDefaultVstName()
+            + (chinese ? juce::String::fromUTF8(u8" (未找到)")
+                       : juce::String(" (unavailable)")));
+    }
+    defaultInstCombo.setSelectedId(selectedId, juce::dontSendNotification);
+    const auto selected = PluginPersistence::resolve(types, gs.getDefaultVstName(),
+        gs.getDefaultVstIdentifier(), gs.getDefaultVstDescription());
+    btnConfigureDefaultInst.setEnabled(selectedId > 1 && selected
+        && !audioEngine.getVstHostManager().isPluginBlocked(*selected));
 }
 
 void PreferencesComponent::GeneralTab::updateText()
@@ -1409,6 +1534,19 @@ void PreferencesComponent::GeneralTab::updateText()
         ? juce::String::fromUTF8(u8"按空格或播放按钮暂停时生效；“停止”按钮始终回到项目起点。")
         : juce::String("Applies to Pause via Space or Play. Stop always returns to the project start."),
         juce::dontSendNotification);
+
+    lblDefaultInstTitle.setText(chinese
+        ? juce::String::fromUTF8(u8"新建工程的默认音源：")
+        : juce::String("Default instrument for new projects:"),
+        juce::dontSendNotification);
+    btnConfigureDefaultInst.setButtonText(chinese
+        ? juce::String::fromUTF8(u8"配置音源...")
+        : juce::String("Configure..."));
+    lblDefaultInstTip.setText(chinese
+        ? juce::String::fromUTF8(u8"“配置音源”会把所选插件加载到当前乐器轨上试听与调整，关闭插件窗口时保存音色。新建空白工程时所有乐器轨使用此音源。")
+        : juce::String("Configure... loads the plugin on the active instrument track so you can hear it; closing the plugin window saves its sound. New blank projects use it on every instrument track."),
+        juce::dontSendNotification);
+    rebuildDefaultInstrumentCombo();
     repaint();
 }
 
@@ -1438,6 +1576,16 @@ void PreferencesComponent::GeneralTab::resized()
     pausePlayheadCombo.setBounds(area.removeFromTop(30).removeFromLeft(std::min(360, area.getWidth())));
     area.removeFromTop(10);
     lblPausePlayheadTip.setBounds(area.removeFromTop(36));
+    area.removeFromTop(24);
+
+    lblDefaultInstTitle.setBounds(area.removeFromTop(24));
+    area.removeFromTop(6);
+    auto instRow = area.removeFromTop(30);
+    btnConfigureDefaultInst.setBounds(instRow.removeFromRight(150));
+    instRow.removeFromRight(10);
+    defaultInstCombo.setBounds(instRow.removeFromLeft(std::min(340, instRow.getWidth())));
+    area.removeFromTop(10);
+    lblDefaultInstTip.setBounds(area.removeFromTop(36));
 }
 
 void PreferencesComponent::GeneralTab::themeChanged()
@@ -1454,6 +1602,14 @@ void PreferencesComponent::GeneralTab::themeChanged()
     lblTip.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     lblPausePlayheadTitle.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
     lblPausePlayheadTip.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
+    defaultInstCombo.setColour(juce::ComboBox::backgroundColourId, CubaseTheme::inputBackground());
+    defaultInstCombo.setColour(juce::ComboBox::textColourId, CubaseTheme::textPrimary());
+    defaultInstCombo.setColour(juce::ComboBox::outlineColourId, CubaseTheme::borderSubtle());
+    defaultInstCombo.setColour(juce::ComboBox::arrowColourId, CubaseTheme::textSecondary());
+    btnConfigureDefaultInst.setColour(juce::TextButton::buttonColourId, CubaseTheme::buttonBackground());
+    btnConfigureDefaultInst.setColour(juce::TextButton::textColourOffId, CubaseTheme::textPrimary());
+    lblDefaultInstTitle.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
+    lblDefaultInstTip.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     sendLookAndFeelChange();
     repaint();
 }

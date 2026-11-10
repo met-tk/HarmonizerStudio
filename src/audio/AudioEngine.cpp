@@ -1,5 +1,7 @@
 #include "AudioEngine.h"
 #include "ChannelStripMath.h"
+#include "../core/PluginPersistence.h"
+#include "../core/Localization.h"
 #include "../core/TrackModel.h"
 #include <cmath>
 #include <set>
@@ -8,8 +10,8 @@
 namespace Harmonizer
 {
 
-AudioEngine::AudioEngine(MidiModel& model, bool openAudioDevice)
-    : midiModel(model), usesAudioDevice(openAudioDevice)
+AudioEngine::AudioEngine(MidiModel& model, bool openAudioDevice, juce::File pluginConfigDirectory)
+    : midiModel(model), usesAudioDevice(openAudioDevice), vstManager(pluginConfigDirectory)
 {
     pausePlayheadMode.store(GeneralSettings::getInstance().getPausePlayheadMode());
     metronomeEnabled.store(openAudioDevice
@@ -18,6 +20,7 @@ AudioEngine::AudioEngine(MidiModel& model, bool openAudioDevice)
     audioFormatManager.registerBasicFormats();
     audioReadAheadThread.startThread();
     midiModel.addListener(this);
+    vstManager.addListener(this);
     // Initialise audio with 0 inputs, 2 outputs, restoring user's device/sampleRate/buffer settings
     auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
     auto file = dir.getChildFile("audio_settings.xml");
@@ -36,7 +39,11 @@ AudioEngine::AudioEngine(MidiModel& model, bool openAudioDevice)
 
 AudioEngine::~AudioEngine()
 {
+    finishDefaultInstrumentConfiguration();
+    vstManager.closePluginEditor();
+    cancelPendingUpdate();
     midiModel.removeListener(this);
+    vstManager.removeListener(this);
     if (auto* tm = trackModel.exchange(nullptr))
         tm->removeListener(this);
     if (usesAudioDevice) saveAudioSettings();
@@ -123,11 +130,30 @@ void AudioEngine::setMetronomeSound(MetronomeSound sound, bool savePreference)
     if (savePreference) GeneralSettings::getInstance().setMetronomeSound(sound);
 }
 
-void AudioEngine::tracksChanged()
-{
+void AudioEngine::tracksChanged(){
     rebuildMeterRegions();
     syncTrackInstruments();
     syncAudioTracks();
+}
+
+void AudioEngine::pluginListChanged()
+{
+    // May arrive from the scan thread; retry loads on the message thread so
+    // plugins that become available recover without a restart.
+    triggerAsyncUpdate();
+}
+
+void AudioEngine::handleAsyncUpdate()
+{
+    if (trackModel.load() == nullptr)
+        return;
+    {
+        const juce::ScopedLock sl(trackRuntimeLock);
+        for (auto& [id, runtime] : trackRuntimes)
+            if (runtime != nullptr)
+                runtime->failedPluginIdentifier.clear();
+    }
+    syncTrackInstruments();
 }
 
 void AudioEngine::trackWillBeRemoved(Track& track)
@@ -143,6 +169,7 @@ void AudioEngine::trackWillBeDuplicated(Track& track)
 
 void AudioEngine::projectWillReplace()
 {
+    finishDefaultInstrumentConfiguration();
     stopAllActiveNotes();
     vstManager.unloadAllPlugins();
     const juce::ScopedLock sl(trackRuntimeLock);
@@ -155,7 +182,79 @@ void AudioEngine::capturePluginStatesToTracks()
     if (auto* tm = trackModel.load())
         for (auto& track : tm->getTracks())
             if (track->getType() == TrackType::Instrument && vstManager.hasLoadedPlugin(track->getId()))
+            {
                 track->setAssignedVstState(vstManager.getPluginState(track->getId()));
+                track->setAssignedVstDescription(vstManager.getLoadedPluginDescription(track->getId()));
+            }
+    saveDefaultInstrumentConfiguration();
+}
+
+bool AudioEngine::assignTrackInstrument(int trackId, const juce::PluginDescription& description,
+                                       const juce::MemoryBlock& state)
+{
+    auto* tm = trackModel.load();
+    auto* track = tm != nullptr ? tm->getTrackById(trackId) : nullptr;
+    if (track == nullptr || track->getType() != TrackType::Instrument) return false;
+    if (!vstManager.loadPlugin(trackId, description, state)) return false;
+    track->setAssignedVstName(description.name);
+    track->setAssignedVstIdentifier(description.createIdentifierString());
+    track->setAssignedVstDescription(description.createXml()->toString());
+    track->setAssignedVstState(state);
+    tm->triggerTracksChanged();
+    return true;
+}
+
+bool AudioEngine::retryTrackInstrument(int trackId)
+{
+    {
+        const juce::ScopedLock sl(trackRuntimeLock);
+        if (auto* runtime = findTrackRuntime(trackId)) runtime->failedPluginIdentifier.clear();
+    }
+    syncTrackInstruments();
+    return vstManager.hasLoadedPlugin(trackId);
+}
+
+juce::String AudioEngine::getTrackInstrumentError(int trackId)
+{
+    const juce::ScopedLock sl(trackRuntimeLock);
+    if (auto* runtime = findTrackRuntime(trackId)) return runtime->pluginError;
+    return {};
+}
+
+bool AudioEngine::configureDefaultInstrument(int trackId, const juce::PluginDescription& description)
+{
+    finishDefaultInstrumentConfiguration();
+    auto& settings = GeneralSettings::getInstance();
+    const auto state = settings.getDefaultVstIdentifier() == description.createIdentifierString()
+        ? settings.getDefaultVstState() : juce::MemoryBlock();
+    if (!assignTrackInstrument(trackId, description, state)) return false;
+    defaultConfigurationTrackId = trackId;
+    vstManager.openPluginEditor(trackId);
+    return true;
+}
+
+void AudioEngine::saveDefaultInstrumentConfiguration()
+{
+    const auto id = defaultConfigurationTrackId;
+    if (id < 0 || !vstManager.hasLoadedPlugin(id)) return;
+    auto& settings = GeneralSettings::getInstance();
+    settings.setDefaultVst(vstManager.getLoadedPluginName(id), vstManager.getLoadedPluginIdentifier(id),
+                           vstManager.getLoadedPluginDescription(id));
+    settings.setDefaultVstState(vstManager.getPluginState(id));
+}
+
+void AudioEngine::finishDefaultInstrumentConfiguration()
+{
+    saveDefaultInstrumentConfiguration();
+    defaultConfigurationTrackId = -1;
+}
+
+void AudioEngine::pluginEditorClosed(int trackId)
+{
+    if (auto* tm = trackModel.load())
+        if (auto* track = tm->getTrackById(trackId); track && vstManager.hasLoadedPlugin(trackId))
+            track->setAssignedVstState(vstManager.getPluginState(trackId));
+    if (trackId == defaultConfigurationTrackId) finishDefaultInstrumentConfiguration();
 }
 
 void AudioEngine::setTrackVolume(int trackId, float volume)
@@ -236,7 +335,7 @@ void AudioEngine::syncTrackInstruments()
             vstManager.unloadPlugin(loadedId);
     }
 
-    const auto& list = vstManager.getPluginList();
+    const auto available = vstManager.getInstrumentTypes();
     for (const auto& track : desired)
     {
         const auto pluginName = track.track->getAssignedVstName();
@@ -259,31 +358,25 @@ void AudioEngine::syncTrackInstruments()
                 }
                 if (failedKey != key)
                 {
-                    const juce::PluginDescription* description = nullptr;
-                    for (const auto& candidate : list.getTypes())
-                        if ((pluginIdentifier.isNotEmpty() && candidate.createIdentifierString() == pluginIdentifier)
-                            || (pluginIdentifier.isEmpty() && candidate.name.equalsIgnoreCase(pluginName)))
-                        {
-                            description = &candidate;
-                            break;
-                        }
-                    if (description != nullptr)
+                    const auto description = PluginPersistence::resolve(available, pluginName, pluginIdentifier,
+                        track.track->getAssignedVstDescription());
+                    juce::String error;
+                    if (description)
                     {
-                        loaded = vstManager.loadPlugin(track.id, *description);
+                        loaded = vstManager.loadPlugin(track.id, *description, track.track->getAssignedVstState());
                         if (loaded)
                         {
-                            const auto& state = track.track->getAssignedVstState();
-                            if (state.getSize() > 0)
-                                vstManager.setPluginState(track.id, state.getData(), (int)state.getSize());
-                            if (auto* modelTrack = tm->getTrackById(track.id))
-                                modelTrack->setAssignedVstIdentifier(description->createIdentifierString());
+                            track.track->setAssignedVstIdentifier(description->createIdentifierString());
+                            track.track->setAssignedVstDescription(description->createXml()->toString());
                         }
+                        else error = vstManager.getLastLoadError();
                     }
-                    if (!loaded)
+                    else error = tr("Instrument not found. Scan or import its VST3 file, then retry. Saved sound is preserved.");
+                    const juce::ScopedLock sl(trackRuntimeLock);
+                    if (auto* runtime = findTrackRuntime(track.id))
                     {
-                        const juce::ScopedLock sl(trackRuntimeLock);
-                        if (auto* runtime = findTrackRuntime(track.id))
-                            runtime->failedPluginIdentifier = key;
+                        runtime->failedPluginIdentifier = loaded ? juce::String() : key;
+                        runtime->pluginError = error;
                     }
                 }
             }
@@ -301,7 +394,10 @@ void AudioEngine::syncTrackInstruments()
             }
             runtime->useVst = loaded;
             if (loaded || pluginName.isEmpty())
+            {
                 runtime->failedPluginIdentifier.clear();
+                runtime->pluginError.clear();
+            }
         }
     }
 }
@@ -395,7 +491,11 @@ void AudioEngine::saveAudioSettings()
     dir.createDirectory();
     auto file = dir.getChildFile("audio_settings.xml");
     if (auto xml = deviceManager.createStateXml())
-        xml->writeTo(file);
+    {
+        juce::TemporaryFile temporary(file);
+        if (xml->writeTo(temporary.getFile()))
+            temporary.overwriteTargetFileWithTemporary();
+    }
 }
 
 void AudioEngine::play()
@@ -872,6 +972,8 @@ void AudioEngine::processSequencerBlock(int numSamples, juce::MidiBuffer& outMid
     double loopStart = midiModel.getLoopStart();
     double loopEnd = midiModel.getLoopEnd();
     bool loop = midiModel.isLoopEnabled() && (loopEnd > loopStart);
+    const bool wrapsLoop = loop && endBeat >= loopEnd;
+    const double preWrapEndBeat = wrapsLoop ? std::max(startBeat, loopEnd) : endBeat;
 
     // Each track keeps its own active notes so overlapping pitches on different
     // instruments cannot stop one another.
@@ -882,7 +984,13 @@ void AudioEngine::processSequencerBlock(int numSamples, juce::MidiBuffer& outMid
             {
                 int offSampleOffset = 0;
                 bool hasEnded = false;
-                if (it->endBeat >= startBeat && it->endBeat < endBeat)
+                if (wrapsLoop)
+                {
+                    hasEnded = true;
+                    const double cutBeat = std::min(it->endBeat, loopEnd);
+                    offSampleOffset = (int)std::clamp((cutBeat - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
+                }
+                else if (it->endBeat >= startBeat && it->endBeat < endBeat)
                 {
                     hasEnded = true;
                     offSampleOffset = (int)std::clamp((it->endBeat - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
@@ -903,7 +1011,13 @@ void AudioEngine::processSequencerBlock(int numSamples, juce::MidiBuffer& outMid
         bool hasEnded = false;
         int offSampleOffset = 0;
 
-        if (it->endBeat >= startBeat && it->endBeat < endBeat)
+        if (wrapsLoop)
+        {
+            hasEnded = true;
+            const double cutBeat = std::min(it->endBeat, loopEnd);
+            offSampleOffset = (int)std::clamp((cutBeat - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
+        }
+        else if (it->endBeat >= startBeat && it->endBeat < endBeat)
         {
             hasEnded = true;
             offSampleOffset = (int)std::clamp((it->endBeat - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
@@ -947,12 +1061,12 @@ void AudioEngine::processSequencerBlock(int numSamples, juce::MidiBuffer& outMid
                 double noteStart = n.startBeat;
                 int sampleOffset = 0;
 
-                if (noteStart >= startBeat && noteStart < endBeat)
+                if (noteStart >= startBeat && noteStart < preWrapEndBeat)
                 {
                     startsHere = true;
                     sampleOffset = (int)std::clamp((noteStart - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
                 }
-                else if (loop && endBeat >= loopEnd)
+                else if (wrapsLoop)
                 {
                     double wrappedEnd = loopStart + (endBeat - loopEnd);
                     if (noteStart >= loopStart && noteStart < wrappedEnd)
@@ -999,12 +1113,12 @@ void AudioEngine::processSequencerBlock(int numSamples, juce::MidiBuffer& outMid
                 double noteStart = n.startBeat;
                 int sampleOffset = 0;
 
-                if (noteStart >= startBeat && noteStart < endBeat)
+                if (noteStart >= startBeat && noteStart < preWrapEndBeat)
                 {
                     startsHere = true;
                     sampleOffset = (int)std::clamp((noteStart - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
                 }
-                else if (loop && endBeat >= loopEnd)
+                else if (wrapsLoop)
                 {
                     double wrappedEnd = loopStart + (endBeat - loopEnd);
                     if (noteStart >= loopStart && noteStart < wrappedEnd)

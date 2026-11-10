@@ -14,17 +14,25 @@ namespace Harmonizer
 
 class AudioEngine : public juce::AudioIODeviceCallback,
                     public juce::Timer,
+                    private juce::AsyncUpdater,
                     private TrackModel::Listener,
-                    private MidiModel::Listener
+                    private MidiModel::Listener,
+                    private VstHostManager::Listener
 {
 public:
-    AudioEngine(MidiModel& model, bool openAudioDevice = true);
+    AudioEngine(MidiModel& model, bool openAudioDevice = true, juce::File pluginConfigDirectory = {});
     ~AudioEngine() override;
 
     void setTrackModel(TrackModel* tm);
     void syncTrackInstruments();
     void syncAudioTracks();
     void capturePluginStatesToTracks();
+    bool assignTrackInstrument(int trackId, const juce::PluginDescription& description,
+                               const juce::MemoryBlock& state = {});
+    bool retryTrackInstrument(int trackId);
+    juce::String getTrackInstrumentError(int trackId);
+    bool configureDefaultInstrument(int trackId, const juce::PluginDescription& description);
+    void finishDefaultInstrumentConfiguration();
     void setTrackVolume(int trackId, float volume);
     void setTrackPan(int trackId, float pan);
 
@@ -42,6 +50,7 @@ public:
     juce::AudioDeviceManager& getDeviceManager()     { return deviceManager; }
     VstHostManager& getVstHostManager()               { return vstManager; }
     BuiltinSynth& getBuiltinSynth()                   { return builtinSynth; }
+    TrackModel* getTrackModel() const                 { return trackModel.load(); }
 
     void saveAudioSettings();
 
@@ -96,6 +105,9 @@ private:
     void trackWillBeRemoved(Track& track) override;
     void trackWillBeDuplicated(Track& track) override;
     void projectWillReplace() override;
+    void pluginListChanged() override;
+    void pluginEditorClosed(int trackId) override;
+    void handleAsyncUpdate() override;
 
     MidiModel& midiModel;
     bool usesAudioDevice = true;
@@ -154,8 +166,11 @@ private:
         bool playable = true;
         bool useVst = false;
         juce::String failedPluginIdentifier;
+        juce::String pluginError;
     };
     std::map<int, std::unique_ptr<TrackRuntime>> trackRuntimes;
+    int defaultConfigurationTrackId = -1;
+    void saveDefaultInstrumentConfiguration();
     struct AudioClipRuntime
     {
         AudioClip clip;

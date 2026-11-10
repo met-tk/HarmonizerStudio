@@ -1,5 +1,6 @@
 #include "VelocityLaneComponent.h"
 #include "CubaseTheme.h"
+#include "../core/TrackModel.h"
 #include "../core/UndoActions.h"
 
 namespace Harmonizer
@@ -85,6 +86,12 @@ void VelocityLaneComponent::paint(juce::Graphics& g)
 
 void VelocityLaneComponent::mouseDown(const juce::MouseEvent& e)
 {
+    if (trackModel != nullptr)
+    {
+        if (const auto* trk = trackModel->getTrackById(trackModel->getActiveTrackId());
+            trk != nullptr && trk->isLocked())
+            return;
+    }
     isDraggingVelocity = true;
     dragInitialNotes = midiModel.getNotes();
 
@@ -93,7 +100,7 @@ void VelocityLaneComponent::mouseDown(const juce::MouseEvent& e)
 
 void VelocityLaneComponent::mouseDrag(const juce::MouseEvent& e)
 {
-    if (!isDraggingVelocity)
+    if (!isDraggingVelocity || getHeight() <= 0)
         return;
 
     float normVel = std::clamp(1.0f - ((float)e.y / (float)getHeight()), 0.01f, 1.0f);
@@ -145,9 +152,18 @@ void VelocityLaneComponent::mouseUp(const juce::MouseEvent&)
     if (isDraggingVelocity)
     {
         isDraggingVelocity = false;
-        UndoActionHelper::performAtomic(&undoManager,
-            new ModifyNotesUndoAction(midiModel, dragInitialNotes, midiModel.getNotes(), "Change Velocity", trackModel),
-            "Change Velocity");
+        const auto& currentNotes = midiModel.getNotes();
+        const bool changed = dragInitialNotes.size() != currentNotes.size()
+            || !std::equal(dragInitialNotes.begin(), dragInitialNotes.end(), currentNotes.begin(),
+                [](const NoteEvent& a, const NoteEvent& b) {
+                    return a.id == b.id && std::abs(a.velocity - b.velocity) < 1e-6f;
+                });
+        if (changed)
+        {
+            UndoActionHelper::performAtomic(&undoManager,
+                new ModifyNotesUndoAction(midiModel, dragInitialNotes, currentNotes, "Change Velocity", trackModel),
+                "Change Velocity");
+        }
     }
 }
 

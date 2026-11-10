@@ -176,8 +176,7 @@ public:
 
                 // Docks for Floating Key Editor Window
                 leftInspector = std::make_unique<InspectorComponent>(
-                    owner.midiModel, owner.trackModel, owner.audioEngine, owner.undoManager,
-                    [this]() { owner.openPreferences(); }
+                    owner.midiModel, owner.trackModel, owner.audioEngine, owner.undoManager
                 );
                 leftInspector->setDockFilter(InspectorComponent::DockSide::Left);
                 leftInspector->onSecondaryDominantRequested = [this]() { owner.startSecondaryDominantPlacement(); };
@@ -199,8 +198,7 @@ public:
                 leftInspector->setDockContext(InspectorComponent::DockContext::KeyEditor);
 
                 rightInspector = std::make_unique<InspectorComponent>(
-                    owner.midiModel, owner.trackModel, owner.audioEngine, owner.undoManager,
-                    [this]() { owner.openPreferences(); }
+                    owner.midiModel, owner.trackModel, owner.audioEngine, owner.undoManager
                 );
                 rightInspector->setDockFilter(InspectorComponent::DockSide::Right);
                 rightInspector->onSecondaryDominantRequested = [this]() { owner.startSecondaryDominantPlacement(); };
@@ -334,7 +332,7 @@ public:
 
                 // Top Toolbar for Floating Key Editor Window (Full Parity with Main Toolbar)
                 detachedToolbar = std::make_unique<ToolbarComponent>(
-                    owner.midiModel, owner.undoManager,
+                    owner.midiModel,
                     [this]() { owner.setViewLayout(ViewLayout::Split); },
                     [this](juce::Component*) { owner.showSectionsManager(0, true); },
                     [this]() { toggleDetachedLeftZone(); },
@@ -536,7 +534,11 @@ public:
 
             void mouseDown(const juce::MouseEvent& e) override
             {
-                if (e.eventComponent == &lblTimeSig || lblTimeSig.getBounds().contains(e.getPosition()))
+                if (e.eventComponent == &lblBpm || lblBpm.getBounds().contains(e.getPosition()))
+                {
+                    detachedDragStartBpm = owner.midiModel.getBpm();
+                }
+                else if (e.eventComponent == &lblTimeSig || lblTimeSig.getBounds().contains(e.getPosition()))
                 {
                     juce::PopupMenu menu;
                     menu.addItem(1, "4/4");
@@ -574,7 +576,7 @@ public:
                 {
                     double delta = -e.getDistanceFromDragStartY() * 0.1;
                     double current = owner.midiModel.getBpm();
-                    double newBpm = std::clamp(std::round(current + delta), 20.0, 400.0);
+                    double newBpm = std::clamp(std::round(detachedDragStartBpm + delta), 20.0, 400.0);
                     if (std::abs(newBpm - current) >= 1.0)
                         owner.midiModel.setBpm(newBpm);
                 }
@@ -680,6 +682,7 @@ public:
             DAWIconButton btnPlay   { DAWIcon::Play,   juce::String::fromUTF8(u8"播放 / 暂停 (Play / Pause) [Space]") };
             DAWIconButton btnStop   { DAWIcon::Stop,   juce::String::fromUTF8(u8"停止 (Stop) [Numpad 0]") };
             DAWIconButton btnLoop   { DAWIcon::Loop,   juce::String::fromUTF8(u8"循环播放 (Cycle / Loop) [/]") };
+            double detachedDragStartBpm = 120.0;
             juce::Label lblBpm, lblTimeSig;
             juce::ToggleButton btnAlwaysOnTop;
         };
@@ -810,6 +813,7 @@ public:
     void languageChanged() override;
     void openPreferences();
     void toggleViewLayout();
+    void applyDefaultInstrumentToBlankProject();
 
     enum class FocusArea
     {
@@ -824,6 +828,11 @@ public:
     void toggleLeftZone();
     void toggleRightZone();
     void showSectionsManager(int initialContextIndex = -1, bool fromDetached = false);
+
+    /// Called by MainWindow when the title-bar close button is pressed.
+    /// In full-screen Key Editor view the close button exits back to the
+    /// arranger instead of quitting; returns true when the close was consumed.
+    bool handleWindowCloseRequest();
 
     /// Called by MainWindow on close — collects current state and writes ui_state.xml
     void collectAndSaveUIState();

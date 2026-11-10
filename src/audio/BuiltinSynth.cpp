@@ -26,12 +26,13 @@ void BuiltinSynthVoice::startNote(int midiNoteNumber, float velocity, juce::Synt
     level = velocity * 0.25;
     tailOff = 0.0;
 
+    const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
     auto cyclesPerSecond = juce::MidiMessage::getMidiNoteInHertz(midiNoteNumber);
-    auto cyclesPerSample = cyclesPerSecond / getSampleRate();
+    auto cyclesPerSample = cyclesPerSecond / sr;
     angleDelta = cyclesPerSample * 2.0 * juce::MathConstants<double>::pi;
     harmonicDelta = angleDelta * 2.0;
 
-    adsr.setSampleRate(getSampleRate());
+    adsr.setSampleRate(sr);
     adsr.reset();
     adsr.noteOn();
 }
@@ -90,7 +91,8 @@ BuiltinSynth::BuiltinSynth()
 
 void BuiltinSynth::prepare(double sampleRate, int)
 {
-    synth.setCurrentPlaybackSampleRate(sampleRate);
+    const double safeRate = (std::isfinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 44100.0;
+    synth.setCurrentPlaybackSampleRate(safeRate);
 }
 
 void BuiltinSynth::renderNextBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages, int startSample, int numSamples)

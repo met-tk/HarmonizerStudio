@@ -1147,6 +1147,16 @@ bool TrackModel::canPlaceEvent(int trackId, double startBeat, double lengthBeats
                 return false;
         }
     }
+    else if (trk->getType() == TrackType::Audio)
+    {
+        for (const auto& c : trk->getAudioClips())
+        {
+            if (c.id == ignoreSelfId) continue;
+            double cEnd = c.startBeat + c.lengthBeats;
+            if (startBeat < cEnd - eps && newEnd > c.startBeat + eps)
+                return false;
+        }
+    }
     else if (trk->getType() == TrackType::Chord)
     {
         for (const auto& c : trk->getChords())
@@ -1542,7 +1552,7 @@ void TrackModel::getModeAtBeat(double beat, int defaultTonicPc, const juce::Stri
 bool TrackModel::mergeClips(int trackId, const std::vector<int64_t>& clipIds, juce::UndoManager* undoManager)
 {
     auto* trk = getTrackById(trackId);
-    if (!trk || trk->getType() != TrackType::Instrument || clipIds.size() < 2)
+    if (!trk || trk->isLocked() || trk->getType() != TrackType::Instrument || clipIds.size() < 2)
         return false;
 
     auto oldClips = trk->getClips();
@@ -1565,26 +1575,44 @@ bool TrackModel::mergeClips(int trackId, const std::vector<int64_t>& clipIds, ju
     std::vector<NoteEvent> mergedNotes;
     juce::String mergedName = toMerge.front().name + " (Merged)";
     juce::Colour mergedColor = toMerge.front().color;
+    bool mergedHasCustomColor = toMerge.front().hasCustomColor;
 
+    int64_t nextNoteId = 1000;
+    for (const auto& c : oldClips)
+        for (const auto& n : c.notes)
+            if (n.id >= nextNoteId)
+                nextNoteId = n.id == std::numeric_limits<int64_t>::max() ? n.id : n.id + 1;
+
+    std::set<int64_t> seenNoteIds;
     for (const auto& c : toMerge)
     {
         minStart = std::min(minStart, c.startBeat);
         maxEnd = std::max(maxEnd, c.startBeat + c.lengthBeats);
-        for (const auto& n : c.notes)
+        for (auto n : c.notes)
         {
+            if (n.id <= 0 || !seenNoteIds.insert(n.id).second)
+            {
+                n.id = nextNoteId++;
+                seenNoteIds.insert(n.id);
+            }
             mergedNotes.push_back(n);
         }
     }
 
     if (minStart > maxEnd) return false;
 
+    int64_t nextClipId = juce::Time::currentTimeMillis();
+    for (const auto& existing : oldClips)
+        nextClipId = std::max(nextClipId, existing.id + 1);
+
     MidiClip newClip;
-    newClip.id = juce::Time::currentTimeMillis();
+    newClip.id = nextClipId;
     newClip.name = mergedName;
     newClip.startBeat = minStart;
     newClip.lengthBeats = std::max(1.0, maxEnd - minStart);
     newClip.notes = mergedNotes;
     newClip.color = mergedColor;
+    newClip.hasCustomColor = mergedHasCustomColor;
     newClip.isSelected = true;
 
     auto newClips = remaining;

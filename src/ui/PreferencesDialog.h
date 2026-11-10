@@ -61,15 +61,19 @@ private:
     juce::TabbedComponent tabbedComponent { juce::TabbedButtonBar::TabsAtTop };
 
     // Tab 0: General / Editing Options
-    class GeneralTab : public juce::Component
+    class GeneralTab : public juce::Component, public VstHostManager::Listener
     {
     public:
         explicit GeneralTab(AudioEngine& engine);
+        ~GeneralTab() override;
         void paint(juce::Graphics& g) override;
         void resized() override;
         void themeChanged();
         void updateText();
+        void pluginListChanged() override;
+        void pluginEditorClosed(int trackId) override;
     private:
+        void rebuildDefaultInstrumentCombo();
         AudioEngine& audioEngine;
         juce::Label lblMidiPartOpenTitle;
         juce::ComboBox midiPartOpenCombo;
@@ -77,6 +81,10 @@ private:
         juce::Label lblPausePlayheadTitle;
         juce::ComboBox pausePlayheadCombo;
         juce::Label lblPausePlayheadTip;
+        juce::Label lblDefaultInstTitle;
+        juce::ComboBox defaultInstCombo;
+        juce::TextButton btnConfigureDefaultInst;
+        juce::Label lblDefaultInstTip;
     };
     std::unique_ptr<GeneralTab> generalTab;
 
@@ -84,7 +92,7 @@ private:
     std::unique_ptr<juce::AudioDeviceSelectorComponent> audioSetupComp;
 
     // Tab 2: VST3 Manager
-    class VstTab : public juce::Component, public VstHostManager::Listener
+    class VstTab : public juce::Component, public VstHostManager::Listener, private juce::Timer
     {
     public:
         VstTab(VstHostManager& vstHost);
@@ -96,9 +104,13 @@ private:
         void themeChanged();
 
     private:
+        void timerCallback() override;
         VstHostManager& vstManager;
+        juce::TextButton btnRetryFailed;
+        juce::Label scanStatus;
         juce::TextButton btnRescan { "Scan for VST3 Plugins" };
         juce::TextButton btnImportSingleFile { "+ Import .vst3 File Directly" };
+        juce::TextButton btnClearPlugins { "Clear All Plugins" };
         juce::TextButton btnAddPath { "+ Add Search Path" };
         juce::TextButton btnRemovePath { "- Remove Path" };
         juce::TextButton btnResetPaths { "Reset Paths" };

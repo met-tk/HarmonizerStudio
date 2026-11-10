@@ -179,6 +179,8 @@ public:
     void setAssignedVstName(const juce::String& name) { assignedVstName = name; }
     const juce::String& getAssignedVstIdentifier() const { return assignedVstIdentifier; }
     void setAssignedVstIdentifier(const juce::String& identifier) { assignedVstIdentifier = identifier; }
+    const juce::String& getAssignedVstDescription() const { return assignedVstDescription; }
+    void setAssignedVstDescription(const juce::String& xml) { assignedVstDescription = xml; }
     const juce::MemoryBlock& getAssignedVstState() const { return assignedVstState; }
     void setAssignedVstState(const juce::MemoryBlock& mb) { assignedVstState = mb; }
 
@@ -246,6 +248,7 @@ public:
         copy->setAssignedVstName(assignedVstName);
         copy->setAssignedVstIdentifier(assignedVstIdentifier);
         copy->setAssignedVstState(assignedVstState);
+        copy->setAssignedVstDescription(assignedVstDescription);
         copy->setHasAuxiliaryMarkerTrack(hasAuxMarker);
         copy->setParentTrackId(parentTrackId);
         copy->setParentFolderId(parentFolderId);
@@ -278,6 +281,7 @@ private:
     juce::String assignedVstName;
     juce::String assignedVstIdentifier;
     juce::MemoryBlock assignedVstState;
+    juce::String assignedVstDescription;
     int parentTrackId = -1;
     int parentFolderId = -1;
     bool folderCollapsed = false;

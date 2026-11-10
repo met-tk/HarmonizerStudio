@@ -1,5 +1,6 @@
 #include "ProjectFile.h"
 #include "TrackModel.h"
+#include "PluginPersistence.h"
 #include "UndoActions.h"
 #include <cmath>
 #include <deque>
@@ -20,40 +21,6 @@ static int pitchClassFromName(const juce::String& name)
             || name.equalsIgnoreCase(KeySignature::getPitchClassName(pc, false)))
             return pc;
     return 0;
-}
-
-static bool decodePluginState(const juce::String& encoded, juce::MemoryBlock& destination)
-{
-    constexpr size_t maxStateBytes = 128u * 1024u * 1024u;
-    const int separator = encoded.indexOfChar('.');
-    if (separator <= 0)
-        return false;
-
-    size_t stateBytes = 0;
-    auto prefixCharacter = encoded.getCharPointer();
-    for (int i = 0; i < separator; ++i)
-    {
-        const auto c = prefixCharacter.getAndAdvance();
-        if (c < '0' || c > '9')
-            return false;
-        stateBytes = stateBytes * 10u + (size_t)(c - '0');
-        if (stateBytes > maxStateBytes)
-            return false;
-    }
-
-    const size_t expectedCharacters = (stateBytes * 8u + 5u) / 6u;
-    const int encodedLength = encoded.length();
-    if ((size_t)(encodedLength - separator - 1) != expectedCharacters)
-        return false;
-    auto character = encoded.getCharPointer() + separator + 1;
-    for (size_t i = 0; i < expectedCharacters; ++i)
-    {
-        const auto c = character.getAndAdvance();
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-              || (c >= '0' && c <= '9') || c == '+' || c == '.'))
-            return false;
-    }
-    return destination.fromBase64Encoding(encoded);
 }
 
 bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFile, const TrackModel* trackModel)
@@ -97,6 +64,8 @@ bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFi
         juce::Array<juce::var> tracksArray;
         for (const auto& trk : trackModel->getTracks())
         {
+            if (trk->getAssignedVstState().getSize() > 128u * 1024u * 1024u)
+                return false; // Do not overwrite a project with state the reader cannot restore.
             auto tObj = std::make_unique<juce::DynamicObject>();
             tObj->setProperty("id", trk->getId());
             tObj->setProperty("name", trk->getName());
@@ -115,6 +84,7 @@ bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFi
             tObj->setProperty("hasAuxMarkerTrack", trk->hasAuxiliaryMarkerTrack());
             tObj->setProperty("assignedVstName", trk->getAssignedVstName());
             tObj->setProperty("assignedVstIdentifier", trk->getAssignedVstIdentifier());
+            tObj->setProperty("assignedVstDescription", trk->getAssignedVstDescription());
             tObj->setProperty("assignedVstState", trk->getAssignedVstState().toBase64Encoding());
 
             // Clips
@@ -532,7 +502,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
             if (auto* nObj = noteVar.getDynamicObject())
             {
                 NoteEvent n;
-                n.id = nObj->getProperty("id");
+                n.id = static_cast<int64_t>(static_cast<juce::int64>(nObj->getProperty("id")));
                 n.pitch = std::clamp((int)nObj->getProperty("pitch"), 0, 127);
                 n.startBeat = std::max(0.0, (double)nObj->getProperty("startBeat"));
                 n.lengthBeats = std::max(0.001, (double)nObj->getProperty("lengthBeats"));
@@ -575,9 +545,17 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                     if (tid <= 0 || tid > (int)maxImportedTrackId
                         || (int)ttype < (int)TrackType::Instrument || (int)ttype > (int)TrackType::Audio)
                         return false;
+                    const bool isSingletonType = (ttype == TrackType::Chord
+                        || ttype == TrackType::Mode
+                        || ttype == TrackType::TimeSignature
+                        || ttype == TrackType::Tempo);
                     for (const auto& existing : loadedTrackModel->getTracks())
+                    {
                         if (existing->getId() == tid)
                             return false;
+                        if (isSingletonType && existing->getType() == ttype)
+                            return false;
+                    }
 
                     auto newTrk = std::make_unique<Track>(tid, tname, ttype);
                     if (tObj->hasProperty("color"))
@@ -608,10 +586,11 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                         newTrk->setAssignedVstName(tObj->getProperty("assignedVstName").toString());
                     if (tObj->hasProperty("assignedVstIdentifier"))
                         newTrk->setAssignedVstIdentifier(tObj->getProperty("assignedVstIdentifier").toString());
+                    newTrk->setAssignedVstDescription(tObj->getProperty("assignedVstDescription").toString());
                     if (tObj->hasProperty("assignedVstState"))
                     {
                         juce::MemoryBlock mb;
-                        if (!decodePluginState(tObj->getProperty("assignedVstState").toString(), mb))
+                        if (!PluginPersistence::decodeState(tObj->getProperty("assignedVstState").toString(), mb))
                             return false;
                         newTrk->setAssignedVstState(mb);
                     }
@@ -624,7 +603,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                             if (auto* cObj = cVar.getDynamicObject())
                             {
                                 MidiClip clip;
-                                clip.id = cObj->getProperty("id");
+                                clip.id = static_cast<int64_t>(static_cast<juce::int64>(cObj->getProperty("id")));
                                 clip.name = cObj->getProperty("name").toString();
                                 clip.startBeat = cObj->getProperty("startBeat");
                                 clip.lengthBeats = cObj->getProperty("lengthBeats");
@@ -640,7 +619,8 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                                         if (auto* cnObj = cnVar.getDynamicObject())
                                         {
                                             NoteEvent cn;
-                                            cn.id = cnObj->getProperty("id");
+                                            cn.id = static_cast<int64_t>(static_cast<juce::int64>(cnObj->getProperty("id")));
+                                            loadedModel.ensureNextNoteIdAbove(cn.id);
                                             cn.pitch = std::clamp((int)cnObj->getProperty("pitch"), 0, 127);
                                             cn.startBeat = std::max(0.0, (double)cnObj->getProperty("startBeat"));
                                             cn.lengthBeats = std::max(0.001, (double)cnObj->getProperty("lengthBeats"));
@@ -662,7 +642,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                         {
                             auto* cObj = cVar.getDynamicObject();
                             AudioClip clip;
-                            clip.id = (int64_t)cObj->getProperty("id");
+                            clip.id = static_cast<int64_t>(static_cast<juce::int64>(cObj->getProperty("id")));
                             clip.name = cObj->getProperty("name").toString();
                             const auto savedPath = cObj->getProperty("sourcePath").toString();
                             juce::File candidate = juce::File::isAbsolutePath(savedPath)
@@ -689,7 +669,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                             if (auto* chObj = chVar.getDynamicObject())
                             {
                                 ChordEvent ch;
-                                ch.id = chObj->getProperty("id");
+                                ch.id = static_cast<int64_t>(static_cast<juce::int64>(chObj->getProperty("id")));
                                 ch.startBeat = chObj->getProperty("startBeat");
                                 ch.lengthBeats = chObj->getProperty("lengthBeats");
                                 ch.root = chObj->getProperty("root");
@@ -710,7 +690,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                                 if (auto* mObj = mVar.getDynamicObject())
                                 {
                                     ModeEvent md;
-                                    md.id = mObj->getProperty("id");
+                                    md.id = static_cast<int64_t>(static_cast<juce::int64>(mObj->getProperty("id")));
                                     md.startBeat = mObj->getProperty("startBeat");
                                     md.lengthBeats = mObj->getProperty("lengthBeats");
                                     md.name = mObj->getProperty("name").toString();
@@ -731,6 +711,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                     // Markers
                     if (auto* mkArr = tObj->getProperty("markers").getArray())
                     {
+                        bool anyMissingStackLayer = false;
                         for (const auto& mkVar : *mkArr)
                         {
                             if (auto* mkObj = mkVar.getDynamicObject())
@@ -744,9 +725,13 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                                     mk.color = juce::Colour::fromString(mkObj->getProperty("color").toString());
                                 if (mkObj->hasProperty("stackLayer"))
                                     mk.stackLayer = (int)mkObj->getProperty("stackLayer");
+                                else
+                                    anyMissingStackLayer = true;
                                 newTrk->getMarkers().push_back(mk);
                             }
                         }
+                        if (anyMissingStackLayer)
+                            TrackModel::computeMarkerStackLayers(newTrk->getMarkers());
                     }
 
                     // Time Signatures
@@ -757,7 +742,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                             if (auto* tsObj = tsVar.getDynamicObject())
                             {
                                 TimeSignatureEvent ts;
-                                ts.id = tsObj->getProperty("id");
+                                ts.id = static_cast<int64_t>(static_cast<juce::int64>(tsObj->getProperty("id")));
                                 ts.startBeat = tsObj->getProperty("startBeat");
                                 ts.numerator = tsObj->getProperty("numerator");
                                 ts.denominator = tsObj->getProperty("denominator");
@@ -779,7 +764,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                             if (auto* tempoObj = tempoVar.getDynamicObject())
                             {
                                 TempoEvent tempo;
-                                tempo.id = tempoObj->getProperty("id");
+                                tempo.id = static_cast<int64_t>(static_cast<juce::int64>(tempoObj->getProperty("id")));
                                 tempo.startBeat = tempoObj->getProperty("startBeat");
                                 tempo.bpm = tempoObj->getProperty("bpm");
                                 tempo.type = (TempoTransitionType)(int)tempoObj->getProperty("type");
@@ -800,7 +785,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
         if (obj->hasProperty("activeTrackId"))
             loadedTrackModel->setActiveTrackId(obj->getProperty("activeTrackId"));
         if (obj->hasProperty("activeClipId"))
-            loadedTrackModel->setActiveClipId(obj->getProperty("activeClipId"));
+            loadedTrackModel->setActiveClipId(static_cast<int64_t>(static_cast<juce::int64>(obj->getProperty("activeClipId"))));
         if (obj->hasProperty("modeTrackOverrideEnabled"))
             loadedTrackModel->setModeTrackOverrideEnabled(obj->getProperty("modeTrackOverrideEnabled"));
         if (auto* visArr = obj->getProperty("pianoRollVisibleTrackIds").getArray())

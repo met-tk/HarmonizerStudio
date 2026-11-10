@@ -299,7 +299,7 @@ public:
     enum class DockContext { Arranger, KeyEditor, Default };
 
     InspectorComponent(MidiModel& model, TrackModel& trackModel, AudioEngine& engine,
-                       juce::UndoManager& undoManager, std::function<void()> onOpenPrefs);
+                       juce::UndoManager& undoManager);
     ~InspectorComponent() override;
 
     void themeChanged() override;
@@ -444,20 +444,6 @@ public:
         return false;
     }
 
-    bool isSectionVisible(int sectionIndex) const {
-        if (isInspectorSectionId(sectionIndex))
-            return getSectionPosition(sectionIndex) != SectionDockPosition::Hidden;
-        return false;
-    }
-    void setSectionVisible(int sectionIndex, bool visible) {
-        if (isInspectorSectionId(sectionIndex)) {
-            if (!visible)
-                setSectionPosition(sectionIndex, SectionDockPosition::Hidden);
-            else if (getSectionPosition(sectionIndex) == SectionDockPosition::Hidden)
-                setSectionPosition(sectionIndex, SectionDockPosition::Left);
-        }
-    }
-
     const std::vector<int>& getSectionOrder() const { return sectionOrder; }
     void setSectionOrder(const std::vector<int>& order) {
         if (order.size() != kInspectorSectionCount) return;
@@ -467,13 +453,6 @@ public:
             seen[(size_t)id] = true;
         }
         sectionOrder = order;
-        resized();
-        repaint();
-    }
-    bool isDockedOnRight() const { return dockFilter == DockSide::Right || dockOnRight; }
-    void setDockedOnRight(bool onRight) {
-        dockOnRight = onRight;
-        dockFilter = onRight ? DockSide::Right : DockSide::Left;
         resized();
         repaint();
     }
@@ -488,9 +467,6 @@ private:
     TrackModel& trackModel;
     AudioEngine& audioEngine;
     juce::UndoManager& undoManager;
-    std::function<void()> openPrefsCallback;
-
-    bool dockOnRight = false;
     DockSide dockFilter = DockSide::Both;
     DockContext currentDockContext = DockContext::Default;
     SectionDockPosition sectionPositions[kInspectorSectionCount] = {
@@ -761,7 +737,6 @@ private:
     juce::TextButton btnGroupByType { "By mode type" };
     juce::TextButton btnApplyCandidate { "Apply Selected Mode" };
     juce::TextButton btnApplyCandidateToRange { "Apply Selection to Mode Track" };
-    bool showingSelectionResults = false;
 
     void updateNoteInfo();
     void updateScaleAndKeyControls();

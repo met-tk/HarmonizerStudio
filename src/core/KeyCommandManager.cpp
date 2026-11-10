@@ -400,7 +400,10 @@ void KeyCommandManager::saveConfig()
             }
         }
     }
-    root.writeTo(getConfigFile());
+    auto file = getConfigFile();
+    juce::TemporaryFile temporary(file);
+    if (root.writeTo(temporary.getFile()))
+        temporary.overwriteTargetFileWithTemporary();
 }
 
 void KeyCommandManager::loadConfig()

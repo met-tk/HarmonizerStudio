@@ -49,22 +49,38 @@ ChordEditorDialog::ChordEditorDialog(const ChordEvent& initialChord, std::functi
         bassInversionCombo.addItem(basses[i], i + 1);
 
     rootCombo.setSelectedId(1);
+    int matchedRootLen = 0;
     for (int i = 0; i < 12; ++i)
     {
-        if (initialChord.chordName.startsWith(roots[i]))
+        const int rLen = (int)std::strlen(roots[i]);
+        if (initialChord.chordName.startsWith(roots[i]) && rLen > matchedRootLen)
         {
             rootCombo.setSelectedId(i + 1);
-            break;
+            matchedRootLen = rLen;
         }
     }
 
+    const juce::String remainderAfterRoot = initialChord.chordName.substring(matchedRootLen)
+        .upToFirstOccurrenceOf("/", false, false)
+        .upToFirstOccurrenceOf("(", false, false)
+        .trim();
     qualityCombo.setSelectedId(1);
+    int matchedQualityLen = -1;
     for (size_t i = 0; i < qualities.size(); ++i)
     {
-        if (initialChord.chordName.contains(qualities[i].id))
+        const auto& qid = qualities[i].id;
+        if (qid == "Maj" && remainderAfterRoot.isEmpty())
+        {
+            if (matchedQualityLen < 0)
+            {
+                qualityCombo.setSelectedId((int)i + 1);
+                matchedQualityLen = 0;
+            }
+        }
+        else if (remainderAfterRoot.startsWith(qid) && qid.length() > matchedQualityLen)
         {
             qualityCombo.setSelectedId((int)i + 1);
-            break;
+            matchedQualityLen = qid.length();
         }
     }
 
@@ -140,6 +156,8 @@ ChordEditorDialog::ChordEditorDialog(const ChordEvent& initialChord, std::functi
     };
 
     updatePreview();
+    if (initialChord.romanNumeral.isNotEmpty())
+        romanEditor.setText(initialChord.romanNumeral, juce::dontSendNotification);
     setSize(440, 320);
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include "PluginPersistence.h"
 
 namespace Harmonizer
 {
@@ -74,9 +75,47 @@ public:
         }
     }
 
+    // Default instrument for blank/new projects. An empty name keeps the
+    // built-in synthesizer; otherwise name+identifier locate the plugin in the
+    // scanned list and state carries its saved configuration.
+    juce::String getDefaultVstName() const { return defaultVstName; }
+    juce::String getDefaultVstIdentifier() const { return defaultVstIdentifier; }
+    juce::MemoryBlock getDefaultVstState() const
+    {
+        juce::MemoryBlock mb;
+        PluginPersistence::decodeState(defaultVstStateB64, mb);
+        return mb;
+    }
+
+    juce::String getDefaultVstDescription() const { return defaultVstDescription; }
+
+    void setDefaultVst(const juce::String& name, const juce::String& identifier,
+                       const juce::String& description = {})
+    {
+        if (defaultVstName != name || defaultVstIdentifier != identifier || defaultVstDescription != description)
+        {
+            if (defaultVstName != name || defaultVstIdentifier != identifier)
+                defaultVstStateB64 = {};
+            defaultVstDescription = description;
+            defaultVstName = name;
+            defaultVstIdentifier = identifier;
+            saveConfig();
+        }
+    }
+
+    void setDefaultVstState(const juce::MemoryBlock& state)
+    {
+        const juce::String encoded = state.toBase64Encoding();
+        if (defaultVstStateB64 != encoded)
+        {
+            defaultVstStateB64 = encoded;
+            saveConfig();
+        }
+    }
+
     void saveConfig()
     {
-        auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
+        auto dir = configDirectory;
         dir.createDirectory();
         auto file = dir.getChildFile("general_settings.xml");
 
@@ -85,6 +124,10 @@ public:
         root.setAttribute("pausePlayheadMode", (int)pausePlayheadMode);
         root.setAttribute("metronomeEnabled", metronomeEnabled);
         root.setAttribute("metronomeSound", (int)metronomeSound);
+        root.setAttribute("defaultVstName", defaultVstName);
+        root.setAttribute("defaultVstIdentifier", defaultVstIdentifier);
+        root.setAttribute("defaultVstState", defaultVstStateB64);
+        root.setAttribute("defaultVstDescription", defaultVstDescription);
         juce::TemporaryFile temporary(file);
         if (root.writeTo(temporary.getFile()))
             temporary.overwriteTargetFileWithTemporary();
@@ -92,7 +135,7 @@ public:
 
     void loadConfig()
     {
-        auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
+        auto dir = configDirectory;
         auto file = dir.getChildFile("general_settings.xml");
         if (!file.existsAsFile())
             return;
@@ -111,9 +154,17 @@ public:
         const int soundVal = xml->getIntAttribute("metronomeSound", 0);
         if (soundVal >= 0 && soundVal <= 2)
             metronomeSound = (MetronomeSound)soundVal;
+        defaultVstName = xml->getStringAttribute("defaultVstName");
+        defaultVstIdentifier = xml->getStringAttribute("defaultVstIdentifier");
+        defaultVstStateB64 = xml->getStringAttribute("defaultVstState");
+        defaultVstDescription = xml->getStringAttribute("defaultVstDescription");
     }
 
 private:
+    friend int runVstSelfTests(const juce::String&);
+    juce::File configDirectory = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile("HarmonizerStudio");
+
     GeneralSettings()
     {
         loadConfig();
@@ -123,6 +174,10 @@ private:
     PausePlayheadMode pausePlayheadMode = PausePlayheadMode::StayAtPause;
     bool metronomeEnabled = false;
     MetronomeSound metronomeSound = MetronomeSound::Classic;
+    juce::String defaultVstName;
+    juce::String defaultVstIdentifier;
+    juce::String defaultVstStateB64;
+    juce::String defaultVstDescription;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(GeneralSettings)
 };

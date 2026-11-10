@@ -38,9 +38,8 @@ public:
     void tracksChanged() override         { repaint(); }
 
 private:
-    enum class DragTarget { None, Playhead, LeftLocator, RightLocator, NewRange };
+    enum class DragTarget { None, Playhead, LeftLocator, RightLocator };
     DragTarget currentDrag = DragTarget::None;
-    double dragAnchorBeat = 0.0;
     double stationaryLocatorBeat = 0.0;
 
 private:

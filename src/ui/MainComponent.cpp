@@ -149,8 +149,7 @@ MainComponent::MainComponent()
     addAndMakeVisible(splitterBar.get());
 
     leftInspector = std::make_unique<InspectorComponent>(
-        midiModel, trackModel, audioEngine, undoManager,
-        [this]() { openPreferences(); }
+        midiModel, trackModel, audioEngine, undoManager
     );
     leftInspector->setDockFilter(InspectorComponent::DockSide::Left);
     leftInspector->onSecondaryDominantRequested = [this]() { startSecondaryDominantPlacement(); };
@@ -172,8 +171,7 @@ MainComponent::MainComponent()
     addAndMakeVisible(leftInspector.get());
 
     rightInspector = std::make_unique<InspectorComponent>(
-        midiModel, trackModel, audioEngine, undoManager,
-        [this]() { openPreferences(); }
+        midiModel, trackModel, audioEngine, undoManager
     );
     rightInspector->setDockFilter(InspectorComponent::DockSide::Right);
     rightInspector->onSecondaryDominantRequested = [this]() { startSecondaryDominantPlacement(); };
@@ -293,7 +291,7 @@ MainComponent::MainComponent()
     };
 
     toolbar = std::make_unique<ToolbarComponent>(
-        midiModel, undoManager,
+        midiModel,
         [this]() { toggleViewLayout(); },
         [this](juce::Component*) { showSectionsManager(); },
         [this]() { toggleLeftZone(); },
@@ -311,7 +309,6 @@ MainComponent::MainComponent()
 
     transport = std::make_unique<TransportBar>(
         midiModel, audioEngine,
-        [this]() { openPreferences(); },
         &trackModel
     );
     addAndMakeVisible(transport.get());
@@ -326,6 +323,13 @@ MainComponent::MainComponent()
 
     // Restore all UI state from previous session
     applyUIState();
+
+    // Startup blank project honours the configured default instrument; deferred
+    // so the window appears before a heavyweight plugin loads synchronously.
+    juce::MessageManager::callAsync([safePtr = juce::Component::SafePointer<MainComponent>(this)]() {
+        if (safePtr != nullptr)
+            safePtr->applyDefaultInstrumentToBlankProject();
+    });
 }
 
 MainComponent::~MainComponent()
@@ -889,7 +893,7 @@ void MainComponent::menuItemSelected(int menuItemID, int)
             juce::AlertWindow::showMessageBoxAsync(
                 juce::AlertWindow::InfoIcon,
                 "About Harmonizer Studio",
-                "Harmonizer Studio v1.0.0 (Phase 1 Build)\n"
+                "Harmonizer Studio v0.1.0 (Phase 1 Build)\n"
                 "A Cubase-inspired MIDI Reharmonization & VST3 Workstation.\n\n"
                 "Created for professional music composers.");
             break;
@@ -904,8 +908,53 @@ void MainComponent::newProject()
     audioEngine.stop();
     midiModel.resetToDefaults();
     trackModel.resetToDefaults();
+    applyDefaultInstrumentToBlankProject();
     undoManager.clearUndoHistory();
     currentProjectFile = juce::File();
+}
+
+void MainComponent::applyDefaultInstrumentToBlankProject()
+{
+    auto& gs = GeneralSettings::getInstance();
+    if (gs.getDefaultVstName().isEmpty())
+        return;
+    bool changed = false;
+    juce::String failedPluginName;
+    for (auto& track : trackModel.getTracks())
+    {
+        if (track->getType() != TrackType::Instrument || track->getAssignedVstName().isNotEmpty())
+            continue;
+        track->setAssignedVstName(gs.getDefaultVstName());
+        track->setAssignedVstIdentifier(gs.getDefaultVstIdentifier());
+        track->setAssignedVstDescription(gs.getDefaultVstDescription());
+        track->setAssignedVstState(gs.getDefaultVstState());
+        changed = true;
+    }
+    if (!changed)
+        return;
+
+    trackModel.triggerTracksChanged(); // AudioEngine loads the plugins synchronously
+
+    auto& host = audioEngine.getVstHostManager();
+    for (auto& track : trackModel.getTracks())
+    {
+        if (track->getType() == TrackType::Instrument
+            && track->getAssignedVstName().isNotEmpty()
+            && !host.hasLoadedPlugin(track->getId()))
+        {
+            failedPluginName = track->getAssignedVstName();
+            // Keep the assignment and sound so a later scan can restore it.
+        }
+    }
+    if (failedPluginName.isNotEmpty())
+    {
+        trackModel.triggerTracksChanged();
+        const bool chinese = Localization::getInstance().getLanguage() == Language::SimplifiedChinese;
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+            chinese ? juce::String::fromUTF8(u8"默认音源加载失败")
+                    : juce::String("Default Instrument Failed to Load"),
+            failedPluginName + "\n\n" + tr("Using built-in instruments temporarily. Saved sounds are preserved. Scan or import the plugins, then retry on each track."));
+    }
 }
 
 void MainComponent::openProject()
@@ -921,6 +970,15 @@ void MainComponent::openProject()
             {
                 currentProjectFile = file;
                 undoManager.clearUndoHistory();
+                juce::StringArray unavailable;
+                for (const auto& track : trackModel.getTracks())
+                    if (track->getType() == TrackType::Instrument && track->getAssignedVstName().isNotEmpty()
+                        && !audioEngine.getVstHostManager().hasLoadedPlugin(track->getId()))
+                        unavailable.add(track->getName() + " / " + track->getAssignedVstName());
+                if (!unavailable.isEmpty())
+                    juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                        tr("Some instruments could not be restored"), unavailable.joinIntoString("\n") + "\n\n"
+                        + tr("Using built-in instruments temporarily. Saved sounds are preserved. Scan or import the plugins, then retry on each track."));
             }
             else
                 juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
@@ -2012,6 +2070,16 @@ void MainComponent::resized()
 //==============================================================================
 // AppStateManager Integration
 //==============================================================================
+bool MainComponent::handleWindowCloseRequest()
+{
+    if (currentLayout == ViewLayout::EditorOnly)
+    {
+        setViewLayout(ViewLayout::ArrangerOnly);
+        return true;
+    }
+    return false;
+}
+
 void MainComponent::collectAndSaveUIState()
 {
     auto& st = AppStateManager::getInstance();

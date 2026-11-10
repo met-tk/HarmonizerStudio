@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ChordEditing.h"
+#include "ChordClassifier.h"
 #include "ScaleDefinitions.h"
 #include "UndoActions.h"
 #include <algorithm>

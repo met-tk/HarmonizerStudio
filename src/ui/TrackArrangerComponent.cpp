@@ -10,6 +10,8 @@
 namespace Harmonizer
 {
 
+TrackArrangerComponent::ArrangerClipboard TrackArrangerComponent::arrangerClipboard;
+
 TrackArrangerComponent::TrackArrangerComponent(TrackModel& tm, MidiModel& mm, AudioEngine& ae,
                                                juce::UndoManager& um,
                                                std::function<void(int, int64_t)> onClipDoubleClicked)
@@ -736,18 +738,11 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                 }
                 else if (result == 2)
                 {
-                    // Edit chord popup
-                    for (auto& c : t->getChords())
+                    for (const auto& c : t->getChords())
                     {
                         if (beatPos >= c.startBeat && beatPos <= (c.startBeat + c.lengthBeats))
                         {
-                            juce::AlertWindow::showOkCancelBox(juce::AlertWindow::QuestionIcon, tr("Edit Chord"),
-                                "Edit chord name (e.g. Dm7, G7, Cmaj7, Fm):",
-                                tr("OK"), tr("Cancel"), nullptr,
-                                juce::ModalCallbackFunction::create([this, &c](int r) {
-                                    // Default OK callback
-                                    trackModel.triggerChordsChanged();
-                                }));
+                            showEditChordDialog(t->getId(), c.id);
                             break;
                         }
                     }
@@ -792,6 +787,17 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                     UndoActionHelper::performAtomic(&undoManager,
                         new ModifyModesUndoAction(trackModel, t->getId(), before, after, "Add Mode Section"),
                         "Add Mode Section");
+                }
+                else if (result == 2)
+                {
+                    for (const auto& m : t->getModes())
+                    {
+                        if (beatPos >= m.startBeat && beatPos <= (m.startBeat + m.lengthBeats))
+                        {
+                            showEditModeDialog(t->getId(), m.id);
+                            break;
+                        }
+                    }
                 }
                 else if (result == 3)
                 {
@@ -882,7 +888,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                     {
                         if (beatPos >= ts.startBeat && beatPos <= (ts.startBeat + ts.lengthBeats))
                         {
-                            int targetId = ts.id;
+                            int64_t targetId = ts.id;
                             TimeSigEditorDialog::showModal(ts, [this, safeMenuThis, trackId, targetId](int newNum, int newDen) {
                                 if (safeMenuThis.getComponent() == nullptr) return;
                                 if (auto* trkObj = trackModel.getTrackById(trackId))
@@ -3591,7 +3597,7 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                     repaint();
                     return;
                 }
-                else if (trk->getType() == TrackType::Marker || trk->getType() == TrackType::TimeSignature)
+                else if (trk->getType() == TrackType::Mode || trk->getType() == TrackType::Marker || trk->getType() == TrackType::TimeSignature)
                 {
                     trk->setLocked(!trk->isLocked());
                     trackModel.triggerTracksChanged();
@@ -3641,7 +3647,6 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
             dragMode = ArrangerDragMode::ReorderTrack;
             dragTrackSourceIndex = trkIdx;
             dragTrackTargetIndex = trkIdx;
-            dragTrackMouseY = e.y;
             repaint();
         }
         else if (e.mods.isPopupMenu())
@@ -3945,7 +3950,7 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                 {
                     for (const auto& ev : t->getTempoEvents())
                         if (ev.isSelected)
-                            selectedDragSnapshots.push_back({ t->getType(), t->getId(), ev.id, {}, ev.startBeat, 1.0 });
+                            selectedDragSnapshots.push_back({ t->getType(), t->getId(), ev.id, {}, ev.startBeat, 1.0, ev.bpm });
                 }
             }
         };
@@ -3978,7 +3983,6 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                 if (e.mods.isAltDown() && clip.isSelected && !trk->isLocked())
                 {
                     collectSelectedSnapshots();
-                    isDuplicatingWithAlt = true;
                     dragMode = ArrangerDragMode::AltDuplicateItem;
                 }
                 else
@@ -4041,7 +4045,6 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                         clip.isSelected = true;
                     }
                     collectSelectedSnapshots();
-                    isDuplicatingWithAlt = true;
                     dragMode = ArrangerDragMode::AltDuplicateItem;
                 }
                 else
@@ -4096,7 +4099,6 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                             c.isSelected = true;
                         }
                         collectSelectedSnapshots();
-                        isDuplicatingWithAlt = true;
                         dragMode = ArrangerDragMode::AltDuplicateItem;
                     }
                     else
@@ -4152,7 +4154,6 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                             md.isSelected = true;
                         }
                         collectSelectedSnapshots();
-                        isDuplicatingWithAlt = true;
                         dragMode = ArrangerDragMode::AltDuplicateItem;
                     }
                     else
@@ -4210,7 +4211,6 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                             m.isSelected = true;
                         }
                         collectSelectedSnapshots();
-                        isDuplicatingWithAlt = true;
                         dragMode = ArrangerDragMode::AltDuplicateItem;
                     }
                     else
@@ -4268,7 +4268,6 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                             ts.isSelected = true;
                         }
                         collectSelectedSnapshots();
-                        isDuplicatingWithAlt = true;
                         dragMode = ArrangerDragMode::AltDuplicateItem;
                     }
                     else
@@ -4314,6 +4313,7 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                     dragStartBeat = clickBeat;
                     itemInitialStartBeat = ev.startBeat;
                     itemInitialLengthBeats = 1.0;
+                    itemInitialBpm = ev.bpm;
                     altGhostStartBeat = ev.startBeat;
                     altGhostLengthBeats = 1.0;
                     altGhostTrackId = trk->getId();
@@ -4326,7 +4326,6 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                             ev.isSelected = true;
                         }
                         collectSelectedSnapshots();
-                        isDuplicatingWithAlt = true;
                         dragMode = ArrangerDragMode::AltDuplicateItem;
                     }
                     else
@@ -4621,7 +4620,6 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
     // 1. Reordering tracks
     if (dragMode == ArrangerDragMode::ReorderTrack)
     {
-        dragTrackMouseY = e.y;
         int targetIdx = (e.y - rulerHeight + scrollTrackY + trackHeight / 2) / trackHeight;
         targetIdx = std::clamp(targetIdx, 0, (int)trackModel.getVisibleTracks().size());
         if (targetIdx != dragTrackTargetIndex)
@@ -4691,7 +4689,7 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
         int my2 = e.getPosition().y;
         marqueeRect = juce::Rectangle<int>::leftTopRightBottom(std::min(mx1, mx2), std::min(my1, my2), std::max(mx1, mx2), std::max(my1, my2));
         int y = rulerHeight - scrollTrackY;
-        for (auto& t : trackModel.getTracks())
+        for (auto* t : trackModel.getVisibleTracks())
         {
             if (t->getType() == TrackType::Audio)
             {
@@ -4766,7 +4764,8 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
                         dragMode == ArrangerDragMode::MoveChord ||
                         dragMode == ArrangerDragMode::MoveMode ||
                         dragMode == ArrangerDragMode::MoveMarker ||
-                        dragMode == ArrangerDragMode::MoveTimeSig);
+                        dragMode == ArrangerDragMode::MoveTimeSig ||
+                        dragMode == ArrangerDragMode::MoveTempoPoint);
     if (e.mods.isCtrlDown())
     {
         // Requirement 8: Ctrl down bypasses snapping for smooth micro-movement in Arranger
@@ -4903,8 +4902,31 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
                 }
                 else if (s.trackType == TrackType::Tempo)
                 {
+                    double bpmDelta = 0.0;
+                    if (dragMode == ArrangerDragMode::MoveTempoPoint)
+                    {
+                        int trackY = rulerHeight - scrollTrackY;
+                        for (const auto* visTrk : trackModel.getVisibleTracks())
+                        {
+                            if (visTrk->getId() == draggedTrackId) break;
+                            trackY += trackHeight;
+                        }
+                        float topY = (float)trackY + 4.0f;
+                        float bottomY = (float)trackY + (float)trackHeight - 6.0f;
+                        float norm = 1.0f - juce::jlimit(0.0f, 1.0f, ((float)e.y - topY) / std::max(1.0f, bottomY - topY));
+                        double targetBpm = std::round((40.0 + norm * (240.0 - 40.0)) * 10.0) / 10.0;
+                        bpmDelta = targetBpm - itemInitialBpm;
+                    }
                     for (auto& ev : t->getTempoEvents())
-                        if (ev.id == s.intId) { ev.startBeat = newStart; break; }
+                    {
+                        if (ev.id == s.intId)
+                        {
+                            ev.startBeat = newStart;
+                            if (dragMode == ArrangerDragMode::MoveTempoPoint)
+                                ev.bpm = std::clamp(std::round((s.initialBpm + bpmDelta) * 10.0) / 10.0, 20.0, 400.0);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -5357,7 +5379,10 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                     }
                     if (found)
                     {
-                        cloneClip.id = juce::Time::currentTimeMillis() + (int64_t)std::rand();
+                        int64_t nextClipId = juce::Time::currentTimeMillis();
+                        for (const auto& existing : beforeClips)
+                            nextClipId = std::max(nextClipId, existing.id + 1);
+                        cloneClip.id = nextClipId;
                         cloneClip.name = cloneClip.name + " (Copy)";
                         cloneClip.startBeat = newStart;
                         cloneClip.isSelected = true;
@@ -5385,7 +5410,10 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                         if (!trackModel.canPlaceEvent(t->getId(), newStart, cloneChord.lengthBeats))
                             continue;
 
-                        cloneChord.id = juce::Time::currentTimeMillis() + (int64_t)std::rand();
+                        int64_t nextChordId = juce::Time::currentTimeMillis();
+                        for (const auto& existing : beforeChords)
+                            nextChordId = std::max(nextChordId, existing.id + 1);
+                        cloneChord.id = nextChordId;
                         cloneChord.startBeat = newStart;
                         cloneChord.isSelected = true;
 
@@ -5409,7 +5437,10 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                         if (!trackModel.canPlaceEvent(t->getId(), newStart, cloneMode.lengthBeats))
                             continue;
 
-                        cloneMode.id = juce::Time::currentTimeMillis() + (int64_t)std::rand();
+                        int64_t nextModeId = juce::Time::currentTimeMillis();
+                        for (const auto& existing : beforeModes)
+                            nextModeId = std::max(nextModeId, existing.id + 1);
+                        cloneMode.id = nextModeId;
                         cloneMode.startBeat = newStart;
                         cloneMode.isSelected = true;
 
@@ -5430,7 +5461,7 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                     }
                     if (found)
                     {
-                        cloneMarker.id = juce::String(juce::Time::currentTimeMillis() + (int64_t)std::rand());
+                        cloneMarker.id = juce::Uuid().toString();
                         cloneMarker.startBeat = newStart;
                         cloneMarker.isSelected = true;
 
@@ -5451,7 +5482,10 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                     }
                     if (found)
                     {
-                        cloneSig.id = juce::Time::currentTimeMillis() + (int64_t)std::rand();
+                        int64_t nextSigId = juce::Time::currentTimeMillis();
+                        for (const auto& existing : beforeSigs)
+                            nextSigId = std::max(nextSigId, existing.id + 1);
+                        cloneSig.id = nextSigId;
                         cloneSig.startBeat = newStart;
                         cloneSig.isSelected = true;
 
@@ -5472,7 +5506,10 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                     }
                     if (found)
                     {
-                        cloneEv.id = juce::Time::currentTimeMillis() + (int64_t)std::rand();
+                        int64_t nextTempoId = juce::Time::currentTimeMillis();
+                        for (const auto& existing : beforeEvents)
+                            nextTempoId = std::max(nextTempoId, existing.id + 1);
+                        cloneEv.id = nextTempoId;
                         cloneEv.startBeat = newStart;
                         cloneEv.isSelected = true;
 
@@ -5730,6 +5767,7 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                 {
                     auto currentClips = t->getClips();
                     auto beforeClips = currentClips;
+                    bool anyChanged = false;
                     for (auto& bc : beforeClips)
                     {
                         for (const auto& s : selectedDragSnapshots)
@@ -5737,101 +5775,131 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                             if (s.trackId == tid && s.intId == bc.id)
                             {
                                 double shift = bc.startBeat - s.initialStartBeat;
-                                bc.startBeat = s.initialStartBeat;
-                                for (auto& n : bc.notes) n.startBeat -= shift;
+                                if (std::abs(shift) > 0.0001)
+                                {
+                                    anyChanged = true;
+                                    bc.startBeat = s.initialStartBeat;
+                                    for (auto& n : bc.notes) n.startBeat -= shift;
+                                }
                                 break;
                             }
                         }
                     }
-                    compoundAction->addAction(std::make_unique<ModifyClipsUndoAction>(trackModel, tid, beforeClips, currentClips, "Move MIDI Parts"));
+                    if (anyChanged)
+                        compoundAction->addAction(std::make_unique<ModifyClipsUndoAction>(trackModel, tid, beforeClips, currentClips, "Move MIDI Parts"));
                 }
                 else if (t->getType() == TrackType::Chord)
                 {
                     auto currentChords = t->getChords();
                     auto beforeChords = currentChords;
+                    bool anyChanged = false;
                     for (auto& bc : beforeChords)
                     {
                         for (const auto& s : selectedDragSnapshots)
                         {
                             if (s.trackId == tid && s.intId == bc.id)
                             {
+                                if (std::abs(bc.startBeat - s.initialStartBeat) > 0.0001)
+                                    anyChanged = true;
                                 bc.startBeat = s.initialStartBeat;
                                 break;
                             }
                         }
                     }
-                    compoundAction->addAction(std::make_unique<ModifyChordsUndoAction>(trackModel, tid, beforeChords, currentChords, "Move Chords"));
+                    if (anyChanged)
+                        compoundAction->addAction(std::make_unique<ModifyChordsUndoAction>(trackModel, tid, beforeChords, currentChords, "Move Chords"));
                 }
                 else if (t->getType() == TrackType::Mode)
                 {
                     auto currentModes = t->getModes();
                     auto beforeModes = currentModes;
+                    bool anyChanged = false;
                     for (auto& bm : beforeModes)
                     {
                         for (const auto& s : selectedDragSnapshots)
                         {
                             if (s.trackId == tid && s.intId == bm.id)
                             {
+                                if (std::abs(bm.startBeat - s.initialStartBeat) > 0.0001)
+                                    anyChanged = true;
                                 bm.startBeat = s.initialStartBeat;
                                 break;
                             }
                         }
                     }
-                    compoundAction->addAction(std::make_unique<ModifyModesUndoAction>(trackModel, tid, beforeModes, currentModes, "Move Modes"));
+                    if (anyChanged)
+                        compoundAction->addAction(std::make_unique<ModifyModesUndoAction>(trackModel, tid, beforeModes, currentModes, "Move Modes"));
                 }
                 else if (t->getType() == TrackType::Marker)
                 {
                     auto currentMarkers = t->getMarkers();
                     auto beforeMarkers = currentMarkers;
+                    bool anyChanged = false;
                     for (auto& bm : beforeMarkers)
                     {
                         for (const auto& s : selectedDragSnapshots)
                         {
                             if (s.trackId == tid && s.stringId == bm.id)
                             {
+                                if (std::abs(bm.startBeat - s.initialStartBeat) > 0.0001)
+                                    anyChanged = true;
                                 bm.startBeat = s.initialStartBeat;
                                 break;
                             }
                         }
                     }
-                    compoundAction->addAction(std::make_unique<ModifyMarkersUndoAction>(trackModel, tid, beforeMarkers, currentMarkers, "Move Markers"));
+                    if (anyChanged)
+                        compoundAction->addAction(std::make_unique<ModifyMarkersUndoAction>(trackModel, tid, beforeMarkers, currentMarkers, "Move Markers"));
                 }
                 else if (t->getType() == TrackType::TimeSignature)
                 {
                     auto currentSigs = t->getTimeSignatures();
                     auto beforeSigs = currentSigs;
+                    bool anyChanged = false;
                     for (auto& bts : beforeSigs)
                     {
                         for (const auto& s : selectedDragSnapshots)
                         {
                             if (s.trackId == tid && s.intId == bts.id)
                             {
+                                if (std::abs(bts.startBeat - s.initialStartBeat) > 0.0001)
+                                    anyChanged = true;
                                 bts.startBeat = s.initialStartBeat;
                                 break;
                             }
                         }
                     }
-                    compoundAction->addAction(std::make_unique<ModifyTimeSignaturesUndoAction>(trackModel, tid, beforeSigs, currentSigs, "Move Time Signatures"));
+                    if (anyChanged)
+                        compoundAction->addAction(std::make_unique<ModifyTimeSignaturesUndoAction>(trackModel, tid, beforeSigs, currentSigs, "Move Time Signatures"));
                 }
                 else if (t->getType() == TrackType::Tempo)
                 {
                     auto currentEvents = t->getTempoEvents();
                     auto beforeEvents = currentEvents;
+                    bool anyChanged = false;
                     for (auto& bev : beforeEvents)
                     {
                         for (const auto& s : selectedDragSnapshots)
                         {
                             if (s.trackId == tid && s.intId == bev.id)
                             {
+                                if (std::abs(bev.startBeat - s.initialStartBeat) > 0.0001
+                                    || std::abs(bev.bpm - s.initialBpm) > 0.0001)
+                                    anyChanged = true;
                                 bev.startBeat = s.initialStartBeat;
+                                bev.bpm = s.initialBpm;
                                 break;
                             }
                         }
                     }
-                    std::sort(currentEvents.begin(), currentEvents.end(), [](const TempoEvent& a, const TempoEvent& b) {
-                        return a.startBeat < b.startBeat;
-                    });
-                    compoundAction->addAction(std::make_unique<ModifyTempoEventsUndoAction>(trackModel, tid, beforeEvents, currentEvents, "Move Tempo Points"));
+                    if (anyChanged)
+                    {
+                        std::sort(currentEvents.begin(), currentEvents.end(), [](const TempoEvent& a, const TempoEvent& b) {
+                            return a.startBeat < b.startBeat;
+                        });
+                        t->getTempoEvents() = currentEvents;
+                        compoundAction->addAction(std::make_unique<ModifyTempoEventsUndoAction>(trackModel, tid, beforeEvents, currentEvents, "Move Tempo Points"));
+                    }
                 }
             }
             if (!compoundAction->isEmpty())
@@ -5889,7 +5957,11 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                         auto beforeClips = trk->getClips();
                         trk->getClips() = currentClips;
 
-                        UndoActionHelper::performAtomic(&undoManager, new ModifyClipsUndoAction(trackModel, trk->getId(), beforeClips, currentClips, "Modify MIDI Part"), "Modify MIDI Part");
+                        if (std::abs(targetStart - itemInitialStartBeat) > 0.0001
+                            || std::abs(targetLen - itemInitialLengthBeats) > 0.0001)
+                        {
+                            UndoActionHelper::performAtomic(&undoManager, new ModifyClipsUndoAction(trackModel, trk->getId(), beforeClips, currentClips, "Modify MIDI Part"), "Modify MIDI Part");
+                        }
                     }
                 }
                 else if (dragMode == ArrangerDragMode::MoveChord || dragMode == ArrangerDragMode::ResizeChordLeft || dragMode == ArrangerDragMode::ResizeChordRight)
@@ -5925,7 +5997,11 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                         auto beforeChords = trk->getChords();
                         trk->getChords() = currentChords;
 
-                        UndoActionHelper::performAtomic(&undoManager, new ModifyChordsUndoAction(trackModel, trk->getId(), beforeChords, currentChords, "Modify Chord"), "Modify Chord");
+                        if (std::abs(targetStart - itemInitialStartBeat) > 0.0001
+                            || std::abs(targetLen - itemInitialLengthBeats) > 0.0001)
+                        {
+                            UndoActionHelper::performAtomic(&undoManager, new ModifyChordsUndoAction(trackModel, trk->getId(), beforeChords, currentChords, "Modify Chord"), "Modify Chord");
+                        }
                     }
                 }
                 else if (dragMode == ArrangerDragMode::MoveMode || dragMode == ArrangerDragMode::ResizeModeLeft || dragMode == ArrangerDragMode::ResizeModeRight)
@@ -5961,16 +6037,23 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                         auto beforeModes = trk->getModes();
                         trk->getModes() = currentModes;
 
-                        UndoActionHelper::performAtomic(&undoManager, new ModifyModesUndoAction(trackModel, trk->getId(), beforeModes, currentModes, "Modify Mode Section"), "Modify Mode Section");
+                        if (std::abs(targetStart - itemInitialStartBeat) > 0.0001
+                            || std::abs(targetLen - itemInitialLengthBeats) > 0.0001)
+                        {
+                            UndoActionHelper::performAtomic(&undoManager, new ModifyModesUndoAction(trackModel, trk->getId(), beforeModes, currentModes, "Modify Mode Section"), "Modify Mode Section");
+                        }
                     }
                 }
                 else if (dragMode == ArrangerDragMode::MoveMarker || dragMode == ArrangerDragMode::ResizeMarkerLeft || dragMode == ArrangerDragMode::ResizeMarkerRight)
                 {
                     auto currentMarkers = trk->getMarkers();
+                    bool markerChanged = false;
                     for (auto& m : trk->getMarkers())
                     {
                         if (m.id == draggedItemStringId)
                         {
+                            markerChanged = std::abs(m.startBeat - itemInitialStartBeat) > 0.0001
+                                || std::abs(m.lengthBeats - itemInitialLengthBeats) > 0.0001;
                             m.startBeat = itemInitialStartBeat;
                             m.lengthBeats = itemInitialLengthBeats;
                             break;
@@ -5979,7 +6062,8 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                     auto beforeMarkers = trk->getMarkers();
                     trk->getMarkers() = currentMarkers;
 
-                    UndoActionHelper::performAtomic(&undoManager, new ModifyMarkersUndoAction(trackModel, trk->getId(), beforeMarkers, currentMarkers, "Modify Marker"), "Modify Marker");
+                    if (markerChanged)
+                        UndoActionHelper::performAtomic(&undoManager, new ModifyMarkersUndoAction(trackModel, trk->getId(), beforeMarkers, currentMarkers, "Modify Marker"), "Modify Marker");
                 }
                 else if (dragMode == ArrangerDragMode::MoveTimeSig)
                 {
@@ -6017,34 +6101,44 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                         auto beforeSigs = trk->getTimeSignatures();
                         trk->getTimeSignatures() = currentSigs;
 
-                        juce::String actName = (dragMode == ArrangerDragMode::MoveTimeSig) ? "Move Time Signature" : "Resize Time Signature";
-                        UndoActionHelper::performAtomic(&undoManager, new ModifyTimeSignaturesUndoAction(trackModel, trk->getId(), beforeSigs, currentSigs, actName), actName);
+                        if (std::abs(targetStart - itemInitialStartBeat) > 0.0001
+                            || std::abs(targetLen - itemInitialLengthBeats) > 0.0001)
+                        {
+                            juce::String actName = (dragMode == ArrangerDragMode::MoveTimeSig) ? "Move Time Signature" : "Resize Time Signature";
+                            UndoActionHelper::performAtomic(&undoManager, new ModifyTimeSignaturesUndoAction(trackModel, trk->getId(), beforeSigs, currentSigs, actName), actName);
+                        }
                     }
                 }
                 else if (dragMode == ArrangerDragMode::MoveTempoPoint)
                 {
                     auto currentEvents = trk->getTempoEvents();
                     auto beforeEvents = currentEvents;
+                    bool tempoChanged = false;
                     for (auto& ev : beforeEvents)
                     {
                         if (ev.id == draggedItemId)
                         {
+                            tempoChanged = std::abs(ev.startBeat - itemInitialStartBeat) > 0.0001
+                                || std::abs(ev.bpm - itemInitialBpm) > 0.0001;
                             ev.startBeat = itemInitialStartBeat;
+                            ev.bpm = itemInitialBpm;
                             break;
                         }
                     }
-                    std::sort(currentEvents.begin(), currentEvents.end(), [](const TempoEvent& a, const TempoEvent& b) {
-                        return a.startBeat < b.startBeat;
-                    });
-                    trk->getTempoEvents() = currentEvents;
-                    UndoActionHelper::performAtomic(&undoManager, new ModifyTempoEventsUndoAction(trackModel, trk->getId(), beforeEvents, currentEvents, "Move Tempo Point"), "Move Tempo Point");
+                    if (tempoChanged)
+                    {
+                        std::sort(currentEvents.begin(), currentEvents.end(), [](const TempoEvent& a, const TempoEvent& b) {
+                            return a.startBeat < b.startBeat;
+                        });
+                        trk->getTempoEvents() = currentEvents;
+                        UndoActionHelper::performAtomic(&undoManager, new ModifyTempoEventsUndoAction(trackModel, trk->getId(), beforeEvents, currentEvents, "Move Tempo Point"), "Move Tempo Point");
+                    }
                 }
             }
         }
     }
 
     dragMode = ArrangerDragMode::None;
-    isDuplicatingWithAlt = false;
     isCreatingItemWithAlt = false;
     marqueeRect = {};
     creatingTrackId = -1;

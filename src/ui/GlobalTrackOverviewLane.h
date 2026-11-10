@@ -131,7 +131,7 @@ private:
         TimeSignatureEvent timeSig;
         double lengthBeats = 4.0;
     };
-    static inline OverviewClipboardItem overviewClipboard;
+    static OverviewClipboardItem overviewClipboard;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(GlobalTrackOverviewLane)
 };

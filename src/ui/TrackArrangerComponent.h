@@ -151,7 +151,6 @@ private:
 
     int dragTrackSourceIndex = -1;
     int dragTrackTargetIndex = -1;
-    int dragTrackMouseY = 0;
 
     // Arranger Clipboard for Ctrl+C / Ctrl+X / Ctrl+V
     struct ArrangerClipboard
@@ -167,14 +166,13 @@ private:
         int sourceTrackId = -1;
         TrackType sourceTrackType = TrackType::Instrument;
     };
-    static inline ArrangerClipboard arrangerClipboard;
+    static ArrangerClipboard arrangerClipboard;
 
     // Marquee Box in Arranger Lane
     juce::Point<int> marqueeStartPos;
     juce::Rectangle<int> marqueeRect;
 
     // Alt + Drag duplicate or create
-    bool isDuplicatingWithAlt = false;
     bool isCreatingItemWithAlt = false;
     int creatingTrackId = -1;
     int64_t creatingItemId = -1;
@@ -209,6 +207,7 @@ private:
         juce::String stringId;
         double initialStartBeat = 0.0;
         double initialLengthBeats = 0.0;
+        double initialBpm = 120.0;
     };
     std::vector<DraggedEventSnapshot> selectedDragSnapshots;
 

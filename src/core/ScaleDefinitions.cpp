@@ -257,7 +257,7 @@ KeyLayout ScaleDefinitions::computeLayout(int tonicPc, const juce::String& scale
     for (size_t i = 0; i < config->intervals.size(); ++i)
     {
         int interval = config->intervals[i];
-        int pc = (layout.tonicPc + interval) % 12;
+        int pc = wrapPitchClass(layout.tonicPc + interval);
         juce::String deg = (i < config->degrees.size()) ? config->degrees[i] : ("Step " + juce::String((int)i + 1));
         pcDegreeMap[pc] = deg;
     }

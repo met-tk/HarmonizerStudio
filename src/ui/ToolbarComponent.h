@@ -16,7 +16,7 @@ class ToolbarComponent : public juce::Component,
                          public CubaseTheme::Listener
 {
 public:
-    ToolbarComponent(MidiModel& model, juce::UndoManager& undoManager,
+    ToolbarComponent(MidiModel& model,
                      std::function<void()> onToggleView,
                      std::function<void(juce::Component*)> onShowSectionsMenu,
                      std::function<void()> onToggleLeftZone = nullptr,
@@ -38,7 +38,6 @@ public:
 private:
     TrackModel* trackModel = nullptr;
     MidiModel& midiModel;
-    juce::UndoManager& undoManager;
     std::function<void()> toggleViewCallback;
     std::function<void(juce::Component*)> showSectionsMenuCallback;
     std::function<void()> toggleLeftZoneCallback;
@@ -64,7 +63,6 @@ public:
     {
     public:
         VectorIconButton(DAWIcon iconType, const juce::String& tooltipText = {});
-        void setIconType(DAWIcon newType);
         void paintButton(juce::Graphics& g, bool isMouseOver, bool isButtonDown) override;
     private:
         DAWIcon type;

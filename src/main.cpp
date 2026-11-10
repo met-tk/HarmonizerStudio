@@ -14,9 +14,35 @@
 #include "core/ModeAnalyzerSelfTests.h"
 #include "core/ChordTheorySelfTests.h"
 #include "audio/ChannelStripMathSelfTests.h"
+#include "audio/VstSelfTests.h"
 
 namespace Harmonizer
 {
+
+// Out-of-process plugin probe: the main app spawns itself with --scan-plugin
+// so a broken plugin can only terminate this disposable child, never the app.
+static int runPluginFileScan(const juce::String& pluginFile, const juce::String& resultFile)
+{
+    juce::AudioPluginFormatManager formats;
+    juce::addDefaultFormatsToManager(formats);
+
+    juce::OwnedArray<juce::PluginDescription> found;
+    for (int i = 0; i < formats.getNumFormats(); ++i)
+    {
+        auto* format = formats.getFormat(i);
+        if (format != nullptr && format->fileMightContainThisPluginType(pluginFile))
+            format->findAllTypesForFile(found, pluginFile);
+    }
+
+    juce::XmlElement root("ScanResult");
+    root.setAttribute("found", found.size());
+    root.setAttribute("path", pluginFile);
+    for (auto* desc : found)
+        if (desc != nullptr)
+            root.addChildElement(desc->createXml().release());
+
+    return juce::File(resultFile).replaceWithText(root.toString()) ? 0 : 2;
+}
 
 class MainWindow : public juce::DocumentWindow,
                    private juce::ComponentListener
@@ -63,6 +89,10 @@ public:
 
     void closeButtonPressed() override
     {
+        // In full-screen Key Editor view the close button exits the view, not the app
+        if (mainComp && mainComp->handleWindowCloseRequest())
+            return;
+
         // Save window geometry before quitting
         saveWindowState();
         if (mainComp)
@@ -101,16 +131,33 @@ public:
     HarmonizerStudioApp() = default;
 
     const juce::String getApplicationName() override       { return "Harmonizer Studio"; }
-    const juce::String getApplicationVersion() override    { return "1.0.0"; }
+    const juce::String getApplicationVersion() override    { return "0.1.0"; }
     bool moreThanOneInstanceAllowed() override
     {
-        // The self-test modes exit without creating a window and must remain
-        // runnable while the editor is open.
-        return isSelfTestCommandLine(getCommandLineParameters());
+        // The self-test and plugin-scan helper modes exit without creating a
+        // window and must remain runnable while the editor is open.
+        return isSelfTestCommandLine(getCommandLineParameters())
+            || getCommandLineParameters().contains("--scan-plugin=");
     }
 
     void initialise(const juce::String& commandLine) override
     {
+        if (commandLine.contains("--scan-plugin="))
+        {
+            // Usage: --scan-plugin=<plugin file> --result=<xml output file>.
+            // Quote characters differ between spawn paths; paths never contain
+            // them, so strip them outright.
+            const auto pluginFile = commandLine.fromFirstOccurrenceOf("--scan-plugin=", false, false)
+                                        .upToFirstOccurrenceOf(" --result=", false, false)
+                                        .removeCharacters("\"").trim();
+            const auto resultFile = commandLine.fromFirstOccurrenceOf(" --result=", false, false)
+                                        .removeCharacters("\"").trim();
+            const int code = runPluginFileScan(pluginFile, resultFile);
+            setApplicationReturnValue(code);
+            quit();
+            return;
+        }
+
         if (isSelfTestCommandLine(commandLine))
         {
 #if JUCE_WINDOWS
@@ -119,7 +166,8 @@ public:
             freopen_s(&fDummy, "CONOUT$", "w", stdout);
             freopen_s(&fDummy, "CONOUT$", "w", stderr);
 #endif
-            int code = commandLine.contains("--run-chord-theory-tests") ? runChordTheorySelfTests()
+            int code = commandLine.contains("--run-vst-tests") ? runVstSelfTests(commandLine)
+                : commandLine.contains("--run-chord-theory-tests") ? runChordTheorySelfTests()
                 : commandLine.contains("--run-channel-strip-tests") ? runChannelStripMathSelfTests()
                 : commandLine.contains("--run-theme-preset-tests") ? runThemePresetSelfTests()
                 : commandLine.contains("--run-mode-colour-tests") ? runModeAnalyzerSelfTests()
@@ -171,7 +219,8 @@ public:
 private:
     static bool isSelfTestCommandLine(const juce::String& commandLine)
     {
-        return commandLine.contains("--run-undo-tests")
+        return commandLine.contains("--run-vst-tests")
+            || commandLine.contains("--run-undo-tests")
             || commandLine.contains("--run-channel-strip-tests")
             || commandLine.contains("--run-chord-theory-tests")
             || commandLine.contains("--run-theme-preset-tests")

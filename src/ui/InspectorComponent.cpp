@@ -209,9 +209,8 @@ void InspectorComponent::MarkerListModel::selectedRowsChanged(int lastRowSelecte
 }
 
 InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEngine& engine,
-                                       juce::UndoManager& um, std::function<void()> onOpenPrefs)
-    : midiModel(model), trackModel(tm), audioEngine(engine), undoManager(um),
-      openPrefsCallback(onOpenPrefs)
+                                       juce::UndoManager& um)
+    : midiModel(model), trackModel(tm), audioEngine(engine), undoManager(um)
 {
     midiModel.addListener(this);
     audioEngine.getVstHostManager().addListener(this);
@@ -333,27 +332,24 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
             host.unloadPlugin(trackId);
             track->setAssignedVstName({});
             track->setAssignedVstIdentifier({});
+            track->setAssignedVstDescription({});
             track->setAssignedVstState({});
             trackModel.triggerTracksChanged();
         }
         else if (id > 1)
         {
-            const auto& list = host.getPluginList();
-            if (auto* desc = list.getType(id - 2))
+            const auto& types = host.getInstrumentTypes();
+            const int pluginIdx = id - 2;
+            if (pluginIdx >= 0 && pluginIdx < types.size())
             {
-                const juce::PluginDescription selectedPlugin(*desc);
-                if (host.loadPlugin(trackId, selectedPlugin))
-                {
-                    track->setAssignedVstName(selectedPlugin.name);
-                    track->setAssignedVstIdentifier(selectedPlugin.createIdentifierString());
-                    track->setAssignedVstState({});
-                    trackModel.triggerTracksChanged();
-                }
-                else
+                const juce::PluginDescription selectedPlugin(types.getReference(pluginIdx));
+                const auto state = track->getAssignedVstIdentifier() == selectedPlugin.createIdentifierString()
+                    ? track->getAssignedVstState() : juce::MemoryBlock();
+                if (!audioEngine.assignTrackInstrument(trackId, selectedPlugin, state))
                 {
                     updateVstSelection();
                     juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                        tr("VST Load Failed"), selectedPlugin.name + " could not be loaded.");
+                        tr("VST Load Failed"), selectedPlugin.name + "\n" + host.getLastLoadError());
                 }
             }
         }
@@ -361,7 +357,14 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     grpInstrument.addAndMakeVisible(vstPluginCombo);
 
     btnOpenEditor.onClick = [this]() {
-        audioEngine.getVstHostManager().openPluginEditor(trackModel.getActiveTrackId());
+        const auto id = trackModel.getActiveTrackId();
+        auto& host = audioEngine.getVstHostManager();
+        if (!host.hasLoadedPlugin(id) && !audioEngine.retryTrackInstrument(id))
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                tr("VST Load Failed"), audioEngine.getTrackInstrumentError(id));
+        else host.openPluginEditor(id);
+        updateVstInfo();
+        updateVstSelection();
     };
     grpInstrument.addAndMakeVisible(btnOpenEditor);
 
@@ -1015,7 +1018,6 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     }
 
     trackModel.addListener(this);
-    CubaseTheme::addListener(this);
     updateScaleAndKeyControls();
     languageChanged();
     updateVstCombo();
@@ -2155,11 +2157,14 @@ void InspectorComponent::updateVstCombo()
 {
     vstPluginCombo.clear(juce::dontSendNotification);
     vstPluginCombo.addItem(tr("Built-in Instrument"), 1);
-    const auto& list = audioEngine.getVstHostManager().getPluginList();
-    for (int i = 0; i < list.getNumTypes(); ++i)
+    const auto& types = audioEngine.getVstHostManager().getInstrumentTypes();
+    for (int i = 0; i < types.size(); ++i)
     {
-        if (auto* desc = list.getType(i))
-            vstPluginCombo.addItem(desc->name + " (" + desc->manufacturerName + ")", i + 2);
+        const auto& desc = types.getReference(i);
+        const bool blocked = audioEngine.getVstHostManager().isPluginBlocked(desc);
+        vstPluginCombo.addItem(desc.name + " (" + desc.manufacturerName + ")"
+            + (blocked ? " [" + tr("Blocked") + "]" : juce::String()), i + 2);
+        vstPluginCombo.setItemEnabled(i + 2, !blocked);
     }
     updateVstSelection();
 }
@@ -2181,25 +2186,35 @@ void InspectorComponent::updateVstSelection()
         return;
     }
 
-    const auto& list = audioEngine.getVstHostManager().getPluginList();
-    for (int i = 0; i < list.getNumTypes(); ++i)
-        if (auto* description = list.getType(i))
-            if ((track->getAssignedVstIdentifier().isNotEmpty()
-                    && description->createIdentifierString() == track->getAssignedVstIdentifier())
-                || (track->getAssignedVstIdentifier().isEmpty()
-                    && description->name.equalsIgnoreCase(track->getAssignedVstName())))
-            {
-                vstPluginCombo.setSelectedId(i + 2, juce::dontSendNotification);
-                return;
-            }
-    vstPluginCombo.setTextWhenNothingSelected(track->getAssignedVstName() + " (unavailable)");
+    const auto& types = audioEngine.getVstHostManager().getInstrumentTypes();
+    for (int i = 0; i < types.size(); ++i)
+    {
+        const auto& description = types.getReference(i);
+        if ((track->getAssignedVstIdentifier().isNotEmpty()
+                && description.createIdentifierString() == track->getAssignedVstIdentifier())
+            || (track->getAssignedVstIdentifier().isEmpty()
+                && description.name.equalsIgnoreCase(track->getAssignedVstName())))
+        {
+            vstPluginCombo.setSelectedId(i + 2, juce::dontSendNotification);
+            return;
+        }
+    }
+    vstPluginCombo.setTextWhenNothingSelected(track->getAssignedVstName() + " (" + tr(audioEngine.getVstHostManager().hasLoadedPlugin(track->getId()) ? "Loaded" : "Unavailable") + ")");
     vstPluginCombo.setSelectedId(0, juce::dontSendNotification);
 }
 
 void InspectorComponent::updateVstInfo()
 {
-    bool hasPlugin = audioEngine.getVstHostManager().hasLoadedPlugin(trackModel.getActiveTrackId());
-    btnOpenEditor.setEnabled(hasPlugin);
+    const int id = trackModel.getActiveTrackId();
+    const auto* track = trackModel.getTrackById(id);
+    const bool assigned = track != nullptr && track->getType() == TrackType::Instrument
+        && track->getAssignedVstName().isNotEmpty();
+    const bool loaded = audioEngine.getVstHostManager().hasLoadedPlugin(id);
+    btnOpenEditor.setEnabled(loaded || assigned);
+    btnOpenEditor.setButtonText(tr(assigned && !loaded ? "Retry Load" : "Open Instrument"));
+    const auto error = audioEngine.getTrackInstrumentError(id);
+    btnOpenEditor.setTooltip(error);
+    vstPluginCombo.setTooltip(error);
 }
 
 juce::String InspectorComponent::analyzeChord(const std::vector<NoteEvent>& sel, juce::String& outRoman)
@@ -2475,7 +2490,6 @@ void InspectorComponent::rebuildModeCandidateRows(int candidateToSelect)
 
 void InspectorComponent::showModeCandidates(const AnalysisResult& result, bool fromSelection)
 {
-    showingSelectionResults = fromSelection;
     const bool chinese = Localization::getInstance().getLanguage() == Language::SimplifiedChinese;
     modeCandidatesList.setTooltip(fromSelection
         ? (chinese ? juce::String::fromUTF8(u8"所选音符的音高集合匹配；优先显示包含全部所选音高的调式。")
@@ -2764,6 +2778,8 @@ void InspectorComponent::analyzeAndPopulateModeTrack()
             tr("No Mode Track found in project."));
         return;
     }
+    if (modeTrack->isLocked())
+        return;
 
     // Run analysis with dynamic meter
     double barLen = (double)midiModel.getTimeSigNumerator() * (4.0 / (double)midiModel.getTimeSigDenominator());
@@ -2773,9 +2789,14 @@ void InspectorComponent::analyzeAndPopulateModeTrack()
     for (const auto& n : notes)
         maxBeat = std::max(maxBeat, n.startBeat + n.lengthBeats);
 
+    const auto beforeModes = modeTrack->getModes();
+    int64_t nextModeId = juce::Time::currentTimeMillis();
+    for (const auto& existing : beforeModes)
+        nextModeId = std::max(nextModeId, existing.id + 1);
+
     std::vector<ModeEvent> newModes;
     ModeEvent me;
-    me.id = juce::Time::currentTimeMillis();
+    me.id = nextModeId;
     me.startBeat = 0.0;
     me.lengthBeats = std::max(16.0, std::ceil(maxBeat / 4.0) * 4.0);
     me.name = result.bestTonic + " " + result.bestScale;
@@ -2785,8 +2806,9 @@ void InspectorComponent::analyzeAndPopulateModeTrack()
     me.color = CubaseTheme::accentCyan();
     newModes.push_back(me);
 
-    modeTrack->getModes() = newModes;
-    trackModel.triggerModesChanged();
+    UndoActionHelper::performAtomic(&undoManager,
+        new ModifyModesUndoAction(trackModel, modeTrack->getId(), beforeModes, newModes, "Analyze & Populate Modes"),
+        "Analyze & Populate Modes");
 
     juce::AlertWindow::showMessageBoxAsync(
         juce::AlertWindow::InfoIcon,
@@ -2921,7 +2943,7 @@ void InspectorComponent::paint(juce::Graphics& g)
     g.fillRect(bounds);
 
     g.setColour(CubaseTheme::borderSubtle());
-    if (dockFilter == DockSide::Right || dockOnRight)
+    if (dockFilter == DockSide::Right)
         g.drawVerticalLine(0, 0.0f, (float)bounds.getHeight());
     else
         g.drawVerticalLine(bounds.getRight() - 1, 0.0f, (float)bounds.getHeight());
@@ -3851,6 +3873,8 @@ void InspectorComponent::extractChordsFromMidiTrack()
             tr("No Chord track found in project. Please add a Chord track first."));
         return;
     }
+    if (chordTrack->isLocked())
+        return;
 
     // Collect all notes from target instrument track clips or from midiModel
     std::vector<NoteEvent> allNotes;
@@ -3892,6 +3916,11 @@ void InspectorComponent::extractChordsFromMidiTrack()
     int endBar = (int)std::ceil(maxBeat / 4.0);
     if (endBar <= startBar) endBar = startBar + 1;
 
+    const auto beforeChords = chordTrack->getChords();
+    int64_t nextChordId = juce::Time::currentTimeMillis();
+    for (const auto& existing : beforeChords)
+        nextChordId = std::max(nextChordId, existing.id + 1);
+
     std::vector<ChordEvent> newChords;
     for (int bar = startBar; bar < endBar; ++bar)
     {
@@ -3920,9 +3949,10 @@ void InspectorComponent::extractChordsFromMidiTrack()
             if (groups.size() == 1 && groups.front().chord.confidence >= 0.5)
             {
                 ChordEvent ce;
-                ce.id = juce::Time::currentTimeMillis() + bar;
+                ce.id = nextChordId++;
                 ce.startBeat = barStart;
                 ce.lengthBeats = 4.0;
+                ce.root = groups.front().chord.rootPitchClass;
                 ce.chordName = groups.front().chord.fullName;
                 ce.romanNumeral = groups.front().chord.romanNumeral;
                 newChords.push_back(ce);
@@ -3939,9 +3969,10 @@ void InspectorComponent::extractChordsFromMidiTrack()
         return;
     }
 
-    // Apply to Chord Track
-    chordTrack->getChords() = newChords;
-    trackModel.triggerChordsChanged();
+    // Apply to Chord Track with full Undo support
+    UndoActionHelper::performAtomic(&undoManager,
+        new ModifyChordsUndoAction(trackModel, chordTrack->getId(), beforeChords, newChords, "Extract Chords from MIDI"),
+        "Extract Chords from MIDI");
 
     juce::AlertWindow::showMessageBoxAsync(
         juce::AlertWindow::InfoIcon,

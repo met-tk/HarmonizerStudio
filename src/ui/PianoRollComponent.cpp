@@ -297,15 +297,6 @@ void PianoRollCanvas::activeClipChanged()
     updateMouseCursor();
 }
 
-void PianoRollCanvas::setZoomAndScroll(double ppb, double sob, float nh, int mp)
-{
-    pixelsPerBeat = ppb;
-    scrollOffsetBeats = sob;
-    noteHeight = nh;
-    minPitch = mp;
-    repaint();
-}
-
 void PianoRollCanvas::setTimelineExtentBeats(double endBeat)
 {
     if (!std::isfinite(endBeat))
@@ -827,6 +818,9 @@ void PianoRollCanvas::showContextMenuForSelectedNotes(juce::Point<int> screenPos
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1)),
                        [this, safeThis](int result) {
         if (safeThis.getComponent() == nullptr) return;
+        const auto* activeTrack = trackModel.getTrackById(trackModel.getActiveTrackId());
+        if (activeTrack != nullptr && activeTrack->isLocked() && result >= 1 && result <= 5)
+            return;
         if (result == 1) // Quantize
         {
             auto oldNotes = midiModel.getNotes();
@@ -1012,6 +1006,8 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
     dragStartPitch = yToPitch((float)e.y);
 
     auto tool = midiModel.getCurrentTool();
+    const auto* activeTrackForEdit = trackModel.getTrackById(trackModel.getActiveTrackId());
+    const bool activeTrackLocked = (activeTrackForEdit != nullptr && activeTrackForEdit->isLocked());
 
     if (tool != ToolType::Select)
         if (const auto* inactive = findInactiveClipAt(e.getPosition()))
@@ -1037,6 +1033,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
 
             if (e.mods.isAltDown())
             {
+                if (activeTrackLocked) return;
                 // Alt + Drag Duplicate: clone current selected notes or this note
                 if (!isAlreadySel)
                     midiModel.selectNote(noteId, false);
@@ -1081,7 +1078,11 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
             // Capture initialNotesState AFTER updating selection so dragging directly moves this note!
             captureInitialNotesForDrag();
 
-            if (e.mods.isCtrlDown() && e.mods.isShiftDown())
+            if (activeTrackLocked)
+            {
+                currentDrag = DragMode::None;
+            }
+            else if (e.mods.isCtrlDown() && e.mods.isShiftDown())
             {
                 currentDrag = DragMode::AdjustVelocity;
                 setMouseCursor(velocityAdjustmentCursor());
@@ -1140,7 +1141,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
         // 3. Third priority: Check clip boundary resizing on active track
         bool nearClipLeft = false, nearClipRight = false;
         int64_t bndClipId = findClipBoundaryAt(e.getPosition(), nearClipLeft, nearClipRight);
-        if (bndClipId >= 0 && (nearClipLeft || nearClipRight))
+        if (!activeTrackLocked && bndClipId >= 0 && (nearClipLeft || nearClipRight))
         {
             if (auto* activeTrk = trackModel.getTrackById(trackModel.getActiveTrackId()))
             {
@@ -1163,6 +1164,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
             activeNoteId = -1;
             if (e.mods.isAltDown())
             {
+                if (activeTrackLocked) return;
                 // Alt + Click on empty canvas draws a new note (Draw tool behavior)
                 captureInitialNotesForDrag();
                 double snapBeat = midiModel.snapBeatToCellStart(dragStartBeat);
@@ -1198,6 +1200,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
 
             if (e.getNumberOfClicks() >= 2)
             {
+                if (activeTrackLocked) return;
                 // Cubase logic: double-click 2nd press creates note and immediately allows dragging its length
                 captureInitialNotesForDrag();
                 double snapBeat = midiModel.snapBeatToCellStart(dragStartBeat);
@@ -1244,6 +1247,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
     }
     else if (tool == ToolType::Draw)
     {
+        if (activeTrackLocked) return;
         captureInitialNotesForDrag();
         double snapBeat = midiModel.snapBeatToCellStart(dragStartBeat);
         double snapLen = midiModel.getSnapBeatInterval();
@@ -1276,6 +1280,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
     }
     else if (tool == ToolType::Split)
     {
+        if (activeTrackLocked) return;
         bool nl, nr;
         int64_t noteId = findNoteAt(e.getPosition(), nl, nr);
         if (noteId >= 0)
@@ -1307,6 +1312,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
     }
     else if (tool == ToolType::Erase)
     {
+        if (activeTrackLocked) return;
         bool nl, nr;
         int64_t noteId = findNoteAt(e.getPosition(), nl, nr);
         if (noteId >= 0)
@@ -1584,7 +1590,8 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
         if (midiModel.isSnapEnabled())
         {
             double snapInt = midiModel.getSnapBeatInterval();
-            delta = std::round(delta / snapInt) * snapInt;
+            if (snapInt > 0.0)
+                delta = std::round(delta / snapInt) * snapInt;
         }
 
         if (auto* activeTrk = trackModel.getTrackById(trackModel.getActiveTrackId()))
@@ -1609,7 +1616,8 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
         if (midiModel.isSnapEnabled())
         {
             double snapInt = midiModel.getSnapBeatInterval();
-            delta = std::round(delta / snapInt) * snapInt;
+            if (snapInt > 0.0)
+                delta = std::round(delta / snapInt) * snapInt;
         }
 
         if (auto* activeTrk = trackModel.getTrackById(trackModel.getActiveTrackId()))
@@ -1700,6 +1708,10 @@ void PianoRollCanvas::mouseDoubleClick(const juce::MouseEvent& e)
 
     // Drag movement threshold: avoid accidental deletion during note drag/move
     if (e.getDistanceFromDragStart() > 3)
+        return;
+
+    if (const auto* activeTrk = trackModel.getTrackById(trackModel.getActiveTrackId());
+        activeTrk != nullptr && activeTrk->isLocked())
         return;
 
     if (midiModel.getCurrentTool() == ToolType::Select)
@@ -1799,6 +1811,29 @@ void PianoRollCanvas::mouseUp(const juce::MouseEvent& e)
     if (currentDrag == DragMode::ResizeClipStart || currentDrag == DragMode::ResizeClipEnd)
     {
         trackModel.syncActiveClipNotes(midiModel.getNotes());
+        if (auto* activeTrk = trackModel.getTrackById(trackModel.getActiveTrackId()))
+        {
+            auto afterClips = activeTrk->getClips();
+            auto beforeClips = afterClips;
+            bool clipChanged = false;
+            for (auto& c : beforeClips)
+            {
+                if (c.id == dragClipId)
+                {
+                    clipChanged = std::abs(c.startBeat - clipInitialStartBeat) > 0.0001
+                        || std::abs(c.lengthBeats - clipInitialLengthBeats) > 0.0001;
+                    c.startBeat = clipInitialStartBeat;
+                    c.lengthBeats = clipInitialLengthBeats;
+                    break;
+                }
+            }
+            if (clipChanged)
+            {
+                UndoActionHelper::performAtomic(&undoManager,
+                    new ModifyClipsUndoAction(trackModel, activeTrk->getId(), beforeClips, afterClips, "Resize MIDI Part"),
+                    "Resize MIDI Part");
+            }
+        }
         dragClipId = -1;
     }
 
@@ -2445,15 +2480,15 @@ PianoRollComponent::PianoRollComponent(MidiModel& model, TrackModel& tm, AudioEn
     : midiModel(model), trackModel(tm), audioEngine(engine), undoManager(um),
       canvas(model, tm, engine, um)
 {
-    ruler = new TimelineRuler(midiModel, audioEngine, &trackModel);
+    ruler = std::make_unique<TimelineRuler>(midiModel, audioEngine, &trackModel);
     ruler->onEdgeScroll = [this](int deltaPx) {
         int curX = viewport.getViewPositionX();
         int newX = std::max(0, curX + deltaPx);
         viewport.setViewPosition(newX, viewport.getViewPositionY());
         syncViews();
     };
-    keyboard = new PianoKeyboardComponent(audioEngine, midiModel);
-    velocityLane = new VelocityLaneComponent(midiModel, undoManager, &trackModel);
+    keyboard = std::make_unique<PianoKeyboardComponent>(audioEngine, midiModel);
+    velocityLane = std::make_unique<VelocityLaneComponent>(midiModel, undoManager, &trackModel);
     overviewLane = std::make_unique<GlobalTrackOverviewLane>(trackModel, midiModel, undoManager, &audioEngine);
     overviewLane->onFocusGained = [this]() {
         if (onFocusGained)
@@ -2465,11 +2500,11 @@ PianoRollComponent::PianoRollComponent(MidiModel& model, TrackModel& tm, AudioEn
             overviewLane->clearSelection();
     };
 
-    addAndMakeVisible(ruler);
+    addAndMakeVisible(ruler.get());
     addAndMakeVisible(overviewLane.get());
-    addAndMakeVisible(velocityLane);
+    addAndMakeVisible(velocityLane.get());
 
-    keyboardViewport.setViewedComponent(keyboard, false);
+    keyboardViewport.setViewedComponent(keyboard.get(), false);
     keyboardViewport.setScrollBarsShown(false, false);
     addAndMakeVisible(keyboardViewport);
 
@@ -2574,9 +2609,6 @@ PianoRollComponent::~PianoRollComponent()
     trackModel.removeListener(this);
     midiModel.removeListener(this);
     audioEngine.removePlayheadListener(this);
-    delete ruler;
-    delete keyboard;
-    delete velocityLane;
 }
 
 void PianoRollComponent::scrollToPitch(int pitch)

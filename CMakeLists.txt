@@ -1,17 +1,25 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(HarmonizerStudio VERSION 1.0.0 LANGUAGES C CXX)
+project(HarmonizerStudio VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Explicit opt-in target for out-of-process scan crash regression checks.
+if (WIN32)
+    add_library(HarmonizerVstCrashProbe MODULE EXCLUDE_FROM_ALL src/audio/tests/CrashProbe.cpp)
+    set_target_properties(HarmonizerVstCrashProbe PROPERTIES
+        PREFIX "" SUFFIX ".vst3"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vst-test-fixtures")
+endif()
 
 # Add JUCE from local third_party folder
 add_subdirectory(third_party/JUCE)
 
 juce_add_gui_app(HarmonizerStudio
     PRODUCT_NAME "Harmonizer Studio"
-    VERSION "1.0.0"
+    VERSION "0.1.0"
 )
 
 target_sources(HarmonizerStudio PRIVATE
@@ -28,9 +36,12 @@ target_sources(HarmonizerStudio PRIVATE
     src/core/MidiModel.cpp
     src/core/UndoActions.h
     src/core/UndoActions.cpp
+    src/core/UndoSelfTests.h
+    src/core/TimelineSnapping.h
     src/core/ProjectFile.h
     src/core/ProjectFile.cpp
     src/core/ProjectSelfTests.h
+    src/core/PluginPersistence.h
     src/core/Localization.h
     src/core/Localization.cpp
     src/core/ModalFunctionEngine.h
@@ -44,6 +55,7 @@ target_sources(HarmonizerStudio PRIVATE
     src/audio/BuiltinSynth.cpp
     src/audio/VstHostManager.h
     src/audio/VstHostManager.cpp
+    src/audio/VstSelfTests.h
     src/audio/AudioEngine.h
     src/audio/AudioEngine.cpp
     src/audio/ChannelStripMath.h
@@ -52,6 +64,7 @@ target_sources(HarmonizerStudio PRIVATE
     # Core Analysis
     src/core/ModeAnalyzer.h
     src/core/ModeAnalyzer.cpp
+    src/core/ModeAnalyzerSelfTests.h
     src/core/ChordClassifier.h
     src/core/ChordClassifier.cpp
     src/core/ChordTheorySelfTests.h
@@ -69,6 +82,7 @@ target_sources(HarmonizerStudio PRIVATE
     src/core/ReharmonizerSelfTests.h
     src/core/ChordEditing.h
     src/core/ChordEditing.cpp
+    src/core/ChordEditingSelfTests.h
     src/core/NoteEditOperations.h
     src/core/NoteEditOperations.cpp
 
@@ -117,14 +131,19 @@ target_compile_definitions(HarmonizerStudio PRIVATE
     JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
-    JUCE_WASAPI=1
-    JUCE_DIRECTSOUND=1
     JUCE_MODAL_LOOPS_PERMITTED=1
     JUCE_DISPLAY_SPLASH_SCREEN=0
     JUCE_REPORT_APP_USAGE=0
-    _UNICODE
-    UNICODE
 )
+
+if (WIN32)
+    target_compile_definitions(HarmonizerStudio PRIVATE
+        JUCE_WASAPI=1
+        JUCE_DIRECTSOUND=1
+        _UNICODE
+        UNICODE
+    )
+endif()
 
 if (MSVC)
     target_compile_options(HarmonizerStudio PRIVATE /utf-8 /MP)

@@ -595,6 +595,7 @@ bool ModifyTimeSignaturesUndoAction::perform()
     if (auto* t = trackModel.getTrackById(trackId))
     {
         t->getTimeSignatures() = newSigs;
+        trackModel.triggerTimeSignaturesChanged();
         trackModel.triggerTracksChanged();
         return true;
     }
@@ -606,6 +607,7 @@ bool ModifyTimeSignaturesUndoAction::undo()
     if (auto* t = trackModel.getTrackById(trackId))
     {
         t->getTimeSignatures() = oldSigs;
+        trackModel.triggerTimeSignaturesChanged();
         trackModel.triggerTracksChanged();
         return true;
     }

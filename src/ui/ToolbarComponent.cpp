@@ -86,12 +86,6 @@ ToolbarComponent::VectorIconButton::VectorIconButton(DAWIcon iconType, const juc
         setTooltip(tooltipText);
 }
 
-void ToolbarComponent::VectorIconButton::setIconType(DAWIcon newType)
-{
-    type = newType;
-    repaint();
-}
-
 void ToolbarComponent::VectorIconButton::paintButton(juce::Graphics& g, bool isMouseOver, bool isButtonDown)
 {
     auto bounds = getLocalBounds().toFloat().reduced(0.5f);
@@ -133,12 +127,12 @@ void ToolbarComponent::VectorIconButton::paintButton(juce::Graphics& g, bool isM
 //==============================================================================
 // ToolbarComponent Implementation
 //==============================================================================
-ToolbarComponent::ToolbarComponent(MidiModel& model, juce::UndoManager& um,
+ToolbarComponent::ToolbarComponent(MidiModel& model,
                                    std::function<void()> onToggleView,
                                    std::function<void(juce::Component*)> onShowSectionsMenu,
                                    std::function<void()> onToggleLeftZone,
                                    std::function<void()> onToggleRightZone)
-    : midiModel(model), undoManager(um),
+    : midiModel(model),
       toggleViewCallback(onToggleView),
       showSectionsMenuCallback(onShowSectionsMenu),
       toggleLeftZoneCallback(onToggleLeftZone),

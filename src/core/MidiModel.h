@@ -166,6 +166,11 @@ public:
     void updateSnapshot();
 
     int64_t generateNextNoteId() { return ++nextId; }
+    void ensureNextNoteIdAbove(int64_t id)
+    {
+        if (id >= nextId)
+            nextId = id;
+    }
 
     void addNote(const NoteEvent& note, bool notify = true);
     void addNotes(const std::vector<NoteEvent>& newNotes, bool notify = true);

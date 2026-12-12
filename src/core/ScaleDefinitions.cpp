@@ -12,24 +12,32 @@ namespace
 {
 int wrapPitchClass(int value) { return (value % 12 + 12) % 12; }
 
-int tonicNamePitchClass(const juce::String& input)
+} // namespace
+
+int ScaleDefinitions::readPitchClass(const juce::String& input, int* prefixLength)
 {
+    if (prefixLength) *prefixLength = 0;
     const auto name = input.trim();
     if (name.isEmpty()) return -1;
     const juce::String letters = "CDEFGAB";
     const int letter = letters.indexOfChar(juce::CharacterFunctions::toUpperCase(name[0]));
     if (letter < 0) return -1;
     int pitch = STANDARD_WHITE_PCS[letter];
-    for (int i = 1; i < name.length(); ++i)
+    int i = 1;
+    for (; i < name.length(); ++i)
     {
         const auto accidental = name[i];
         if (accidental == '#' || accidental == 0x266F) ++pitch;
         else if (accidental == 'b' || accidental == 0x266D) --pitch;
+        else if (prefixLength) break;
         else return -1;
     }
+    if (prefixLength) *prefixLength = i;
     return wrapPitchClass(pitch);
 }
 
+namespace
+{
 int spellingCost(const juce::String& tonicName, int tonicPc,
                  const std::vector<int>& scaleIntervals)
 {
@@ -56,6 +64,31 @@ juce::String ScaleDefinitions::getPitchName(int pc)
 {
     int safePc = ((pc % 12) + 12) % 12;
     return PITCH_NAMES[safePc];
+}
+
+juce::String ScaleDefinitions::spellDegree(int pc, const juce::String& root, int degreeOffset)
+{
+    if (root.isEmpty()) return getPitchName(pc);
+    const juce::String letters = "CDEFGAB";
+    const int start = letters.indexOfChar(juce::CharacterFunctions::toUpperCase(root[0]));
+    if (start < 0) return getPitchName(pc);
+    const int letter = (start + (degreeOffset % 7) + 7) % 7;
+    int accidental = wrapPitchClass(pc - STANDARD_WHITE_PCS[letter]);
+    if (accidental > 6) accidental -= 12;
+    return letters.substring(letter, letter + 1)
+        + juce::String::repeatedString(accidental < 0 ? "b" : "#", std::abs(accidental));
+}
+
+juce::String KeyLayout::pitchLabel(int midiPitch) const
+{
+    const auto& name = pitchClasses[wrapPitchClass(midiPitch)].name;
+    if (name.isEmpty()) return ScaleDefinitions::getPitchName(midiPitch) + juce::String(midiPitch / 12 - 1);
+    // B#3 and C4 share a MIDI key, as do Cb4 and B3.
+    const int letter = juce::String("CDEFGAB").indexOfChar(juce::CharacterFunctions::toUpperCase(name[0]));
+    int written = letter >= 0 ? STANDARD_WHITE_PCS[letter] : wrapPitchClass(midiPitch);
+    for (int i = 1; i < name.length(); ++i)
+        written += name[i] == '#' || name[i] == 0x266F ? 1 : -1;
+    return name + juce::String((midiPitch - written) / 12 - 1);
 }
 
 bool ScaleDefinitions::isPhysicalWhite(int pc)
@@ -184,36 +217,70 @@ const std::vector<ScaleConfig>& ScaleDefinitions::getAllScales()
     return s_allScales;
 }
 
-void ScaleDefinitions::registerCustomScale(const juce::String& name, const std::vector<int>& intervals, const std::vector<juce::String>& degrees)
+namespace
 {
-    ensureDefaultScales();
-    for (auto& s : s_allScales)
-    {
-        if (s.name.equalsIgnoreCase(name))
-        {
-            s.intervals = intervals;
-            s.degrees = degrees;
-            return;
-        }
-    }
-    ScaleConfig sc;
-    sc.name = name;
-    sc.category = "Custom";
-    sc.intervals = intervals;
-    sc.degrees = degrees;
-    s_allScales.push_back(sc);
+bool validCustomScale(const ScaleConfig& scale)
+{
+    if (scale.name.trim().isEmpty() || scale.name != scale.name.trim() || scale.name.length() > 128
+        || scale.intervals.empty() || scale.intervals.front() != 0 || scale.intervals.back() > 11
+        || scale.intervals.size() > 12 || (!scale.degrees.empty() && scale.degrees.size() != scale.intervals.size()))
+        return false;
+    if (std::adjacent_find(scale.intervals.begin(), scale.intervals.end(),
+                           [](int a, int b) { return a >= b; }) != scale.intervals.end()) return false;
+    return std::all_of(scale.degrees.begin(), scale.degrees.end(),
+                       [](const auto& label) { return label.isNotEmpty() && label.length() <= 128; });
 }
 
+bool sameScaleName(const ScaleConfig& a, const juce::String& name)
+{
+    return a.name.equalsIgnoreCase(name)
+        || (a.category != "Custom" && a.name.upToFirstOccurrenceOf(" (", false, false).equalsIgnoreCase(name));
+}
+}
+
+bool ScaleDefinitions::replaceCustomScales(const std::vector<ScaleConfig>& definitions)
+{
+    ensureDefaultScales();
+    std::vector<ScaleConfig> next;
+    for (const auto& scale : s_allScales)
+        if (scale.category != "Custom") next.push_back(scale);
+    for (const auto& scale : definitions)
+    {
+        if (scale.category != "Custom" || !validCustomScale(scale)
+            || std::any_of(next.begin(), next.end(), [&](const auto& s) { return sameScaleName(s, scale.name); }))
+            return false;
+        next.push_back(scale);
+    }
+    s_allScales.swap(next);
+    return true;
+}
+
+bool ScaleDefinitions::registerCustomScale(const juce::String& name, const std::vector<int>& intervals,
+                                           const std::vector<juce::String>& degrees)
+{
+    ensureDefaultScales();
+    ScaleConfig custom { name.trim(), "Custom", intervals, degrees };
+    if (!validCustomScale(custom)) return false;
+    for (const auto& scale : s_allScales)
+        if (sameScaleName(scale, custom.name))
+            return scale.category == "Custom" && scale.name == custom.name
+                && scale.intervals == intervals && scale.degrees == degrees;
+    s_allScales.push_back(std::move(custom));
+    return true;
+}
 
 const ScaleConfig* ScaleDefinitions::findScale(const juce::String& name)
 {
     const auto& scales = getAllScales();
+    const auto query = name.trim();
+    if (query.isEmpty()) return nullptr;
     for (const auto& s : scales)
-    {
-        if (s.name.equalsIgnoreCase(name) || s.name.startsWithIgnoreCase(name))
-            return &s;
-    }
-    return &scales[0];
+        if (s.name.equalsIgnoreCase(query)) return &s;
+    for (const auto& s : scales)
+        if (sameScaleName(s, query)) return &s;
+    if (query.equalsIgnoreCase("Major") || query.equalsIgnoreCase("Natural Major")) return &scales[0];
+    if (query.equalsIgnoreCase("Minor") || query.equalsIgnoreCase("Natural Minor")) return &scales[1];
+    return nullptr;
 }
 
 juce::String ScaleDefinitions::getPreferredTonicName(int tonicPc,
@@ -245,42 +312,34 @@ KeyLayout ScaleDefinitions::computeLayout(int tonicPc, const juce::String& scale
 {
     KeyLayout layout;
     layout.tonicPc = ((tonicPc % 12) + 12) % 12;
-    layout.tonicName = tonicNamePitchClass(tonicName) == layout.tonicPc
+    layout.tonicName = readPitchClass(tonicName) == layout.tonicPc
         ? tonicName.trim() : getPreferredTonicName(layout.tonicPc, scaleName);
     layout.scaleName = scaleName;
 
     const auto* config = findScale(scaleName);
-    if (config == nullptr)
-        config = &getAllScales()[0];
-
-    std::map<int, juce::String> pcDegreeMap;
-    for (size_t i = 0; i < config->intervals.size(); ++i)
-    {
-        int interval = config->intervals[i];
-        int pc = wrapPitchClass(layout.tonicPc + interval);
-        juce::String deg = (i < config->degrees.size()) ? config->degrees[i] : ("Step " + juce::String((int)i + 1));
-        pcDegreeMap[pc] = deg;
-    }
-
+    static constexpr int chromaticDegree[] { 0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6 };
     for (int pc = 0; pc < 12; ++pc)
     {
         auto& info = layout.pitchClasses[pc];
         info.pc = pc;
-        info.name = PITCH_NAMES[pc];
         info.isPhysicalWhite = isPhysicalWhite(pc);
-        info.isTonic = (pc == layout.tonicPc);
-
-        auto it = pcDegreeMap.find(pc);
-        if (it != pcDegreeMap.end())
+        info.isTonic = pc == layout.tonicPc;
+        info.isInScale = false;
+        const int rel = wrapPitchClass(pc - layout.tonicPc);
+        int degree = chromaticDegree[rel];
+        if (config != nullptr)
         {
-            info.isInScale = true;
-            info.degreeName = it->second;
+            const auto found = std::find(config->intervals.begin(), config->intervals.end(), rel);
+            if (found != config->intervals.end())
+            {
+                const auto index = (size_t)std::distance(config->intervals.begin(), found);
+                if (config->intervals.size() == 7) degree = (int)index;
+                info.isInScale = true;
+                info.degreeName = index < config->degrees.size() ? config->degrees[index]
+                    : ("Step " + juce::String((int)index + 1));
+            }
         }
-        else
-        {
-            info.isInScale = false;
-            info.degreeName = "";
-        }
+        info.name = spellDegree(pc, layout.tonicName, degree);
     }
 
     return layout;

@@ -151,6 +151,11 @@ inline int runChordTheorySelfTests()
         && findQuality("7(#5)") != qualityCatalog.end();
     check("public quality catalogue includes add-four and altered-fifth aliases",
           exposesEnharmonicFormulae);
+    const auto lydianThirteenth = findQuality("maj13#11");
+    check("quick chord 125 shares its complete recognition formula with the public catalogue",
+          lydianThirteenth != qualityCatalog.end()
+          && lydianThirteenth->requiredIntervals == std::vector<int>{ 0, 2, 4, 6, 7, 9, 11 }
+          && lydianThirteenth->recognitionOnly);
     bool publishesThirteenthWithoutEleventh = true;
     for (const auto& [quality, voicing] :
          { std::pair<const char*, std::vector<int>>{ "13", { 0, 2, 4, 7, 9, 10 } },
@@ -885,6 +890,45 @@ inline int runChordTheorySelfTests()
               && alteredDominant.generatedChordNames
                   == std::vector<juce::String>{ alteredName },
           alteredName);
+
+    {
+        const auto a = ChordClassifier::identifyChordFromPitches({ 61, 64, 67, 69 });
+        const auto fs = ChordClassifier::identifyChordFromPitches({ 58, 61, 64, 66 });
+        check("slash bass and Roman bass share the third of A7", a.fullName == "A7/C#"
+              && a.romanNumeral == "VI7/#1", a.fullName + " " + a.romanNumeral);
+        check("chromatic dominant uses A sharp as the third of F sharp", fs.fullName == "F#7/A#"
+              && fs.romanNumeral == "#IV7/#6", fs.fullName + " " + fs.romanNumeral);
+        check("written B sharp and C flat use the correct octave",
+              ScaleDefinitions::computeLayout(1, "Ionian", "C#").pitchLabel(60) == "B#3"
+              && ScaleDefinitions::computeLayout(6, "Ionian", "Gb").pitchLabel(59) == "Cb4");
+        bool allRoots = true, stable = true;
+        for (int key = 0; key < 12; ++key)
+        {
+            std::vector<int> extended;
+            for (int offset : { 0, 4, 7, 11, 14, 18, 21 }) extended.push_back(48 + key + offset);
+            const auto named = ChordClassifier::identifyChordFromPitches(extended, key);
+            allRoots &= named.rootPitchClass == key && named.quality == "maj13#11";
+            const auto tied = ChordClassifier::identifyChordFromPitches(
+                { 57 + key, 60 + key, 62 + key, 65 + key }, key);
+            stable &= tied.rootPitchClass == (key + 2) % 12 && tied.quality == "m7"
+                && !tied.alternatives.empty() && tied.alternatives.front().quality == "6"
+                && tied.alternatives.front().rootPitchClass == (key + 5) % 12;
+        }
+        check("complete major thirteenth sharp eleven round-trips in all keys", allRoots);
+        check("transposing an ambiguous ii7/IV6 preserves its relative reading and alternative", stable);
+        MidiModel source;
+        TrackModel timeline;
+        source.setAllNotes({ note(101, 59), note(102, 62), note(103, 65), note(104, 69) });
+        auto half = SecondaryDominant::prepare(source, timeline, {});
+        check("secondary dominant label keeps the target's half-diminished quality", half.succeeded()
+              && half.targetFunctions == std::vector<juce::String>{ juce::String::fromUTF8(u8"V/viiø") });
+        source.setAllNotes({ note(101, 60), note(102, 64), note(103, 67),
+                             note(104, 65, 2), note(105, 69, 2), note(106, 72, 2) });
+        const auto target = SecondaryDominant::inferTargetRoot(0, source, timeline);
+        timeline.getChordTrack()->getChords()[1].chordName = "G7";
+        check("real MIDI outranks untouched examples, authored harmony retains priority",
+              target && *target == 5 && SecondaryDominant::inferTargetRoot(0, source, timeline) == 7);
+    }
 
     const auto summary = juce::String(checks - failures) + "/" + juce::String(checks)
         + " music-theory acceptance checks passed";

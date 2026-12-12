@@ -1,5 +1,7 @@
+#include "../core/AppPaths.h"
 #include "CubaseTheme.h"
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <iterator>
@@ -32,8 +34,7 @@ juce::File themeSettingsFile()
 {
     if (testThemeSettingsFile.getFullPathName().isNotEmpty())
         return testThemeSettingsFile;
-    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-        .getChildFile("HarmonizerStudio").getChildFile("theme_settings.xml");
+    return AppPaths::dataDirectory().getChildFile("theme_settings.xml");
 }
 
 auto findSavedTheme(int id)
@@ -655,6 +656,20 @@ void CubaseTheme::loadThemeConfig()
     }
 }
 
+namespace
+{
+// Store the measured layout on the message box so that sizing and painting
+// use the same line breaks, including in uninterrupted plug-in filenames.
+struct AlertCopy final : juce::ReferenceCountedObject
+{
+    juce::TextLayout title, body;
+    juce::Rectangle<float> titleArea, bodyArea;
+    bool scrollable = false;
+};
+
+const juce::Identifier alertCopyKey { "harmonizerAlertCopy" };
+}
+
 int runThemePresetSelfTests()
 {
     const auto oldPalette = activePalette;
@@ -739,6 +754,44 @@ int runThemePresetSelfTests()
     check("deletion and current custom colors survive reload",
           CubaseTheme::getSavedPresets().empty()
           && CubaseTheme::buttonBackground() == juce::Colour(0xff8899aa));
+
+    // Match the transparent label that JUCE overlays on the visible alert text.
+    CubaseTheme theme;
+    juce::Label label({}, "Save changes?");
+    label.setSize(240, 40);
+    label.setColour(juce::Label::backgroundColourId, juce::Colours::transparentBlack);
+    label.setColour(juce::Label::outlineColourId, juce::Colours::transparentBlack);
+    const auto labelPaintsText = [&](juce::Colour colour)
+    {
+        label.setColour(juce::Label::textColourId, colour);
+        juce::Image image(juce::Image::ARGB, label.getWidth(), label.getHeight(), true);
+        {
+            juce::Graphics g(image);
+            theme.drawLabel(g, label);
+        }
+        juce::RectangleList<int> pixels;
+        image.createSolidAreaMask(pixels, 0.01f);
+        return !pixels.isEmpty();
+    };
+    check("transparent accessibility labels do not duplicate alert text",
+          !labelPaintsText(juce::Colours::transparentBlack));
+    check("visible low-contrast labels still render", labelPaintsText(CubaseTheme::bgPanel()));
+
+    const auto filename = juce::String::repeatedString("LongPluginName", 10) + ".vst3";
+    std::unique_ptr<juce::AlertWindow> alert(theme.createAlertWindow(
+        "Unsaved changes", filename, "Save", "Discard", "Cancel",
+        juce::MessageBoxIconType::QuestionIcon, 3, nullptr));
+    auto* copy = dynamic_cast<AlertCopy*>(alert->getProperties()[alertCopyKey].getObject());
+    check("long filenames wrap through the extension and stay accessible",
+          copy && copy->body.getNumLines() > 1
+          && copy->body.getLine(copy->body.getNumLines() - 1).stringRange.getEnd() == filename.length()
+          && alert->getDescription().contains(filename));
+    check("message, title and three confirmation buttons have separate bounds",
+          copy && copy->titleArea.getBottom() < copy->bodyArea.getY()
+          && alert->getNumButtons() == 3 && copy->bodyArea.getBottom() < alert->getButton(0)->getY()
+          && alert->getButton(0)->getRight() < alert->getButton(1)->getX()
+          && alert->getButton(1)->getRight() < alert->getButton(2)->getX()
+          && alert->getLocalBounds().contains(alert->getButton(2)->getBounds()));
     return failures == 0 ? 0 : 1;
 }
 
@@ -881,6 +934,99 @@ void CubaseTheme::drawPopupMenuBackground(juce::Graphics& g, int width, int heig
     g.drawRoundedRectangle(0.5f, 0.5f, (float)width - 1.0f, (float)height - 1.0f, 4.0f, 1.0f);
 }
 
+juce::AlertWindow* CubaseTheme::createAlertWindow(const juce::String& title, const juce::String& message,
+                                                 const juce::String& button1, const juce::String& button2,
+                                                 const juce::String& button3, juce::MessageBoxIconType icon,
+                                                 int numButtons, juce::Component* associatedComponent)
+{
+    // Let JUCE own keyboard shortcuts, button results and the accessible message.
+    auto* alert = juce::LookAndFeel_V4::createAlertWindow(title, message, button1, button2, button3,
+                                                         icon, numButtons, associatedComponent);
+    if (message.isEmpty() || numButtons == 0)
+        return alert;
+
+    const int left = icon == juce::MessageBoxIconType::NoIcon ? 24 : 68;
+    const int maxWidth = std::clamp(alert->getParentWidth() - 48, 400, 580);
+    const int width = std::clamp(alert->getWidth(), 400, maxWidth);
+    const float measure = (float)(width - left - 24);
+    const auto colour = alert->findColour(juce::AlertWindow::textColourId);
+    auto* copy = new AlertCopy();
+    alert->getProperties().set(alertCopyKey, juce::var(copy));
+    const auto layout = [&](juce::TextLayout& result, const juce::String& text, juce::Font font, float y)
+    {
+        juce::AttributedString content;
+        content.setWordWrap(juce::AttributedString::byChar);
+        content.setLineSpacing(4.0f);
+        content.append(text, font, colour);
+        result.createLayout(content, measure);
+        return juce::Rectangle<float>((float)left, y, measure, std::ceil(result.getHeight()));
+    };
+    copy->titleArea = layout(copy->title, title, getAlertWindowTitleFont(), 24.0f);
+    copy->bodyArea = layout(copy->body, message, getAlertWindowMessageFont(),
+                            copy->titleArea.getBottom() + 12.0f);
+    const int maxHeight = std::min(640, alert->getParentHeight() - 64);
+    const int maxBodyHeight = std::max(60, maxHeight - (int)copy->bodyArea.getY()
+                                          - 28 - getAlertWindowButtonHeight() - 18);
+    if (copy->bodyArea.getHeight() > (float)maxBodyHeight)
+    {
+        // For long diagnostics, keep the standard read-only JUCE text block,
+        // but constrain it to the same column and leave the buttons in view.
+        alert->setMessage({});
+        alert->addTextBlock(message);
+        copy->scrollable = true;
+        copy->bodyArea.setHeight((float)maxBodyHeight);
+        for (auto* child : alert->getChildren())
+            if (auto* block = dynamic_cast<juce::TextEditor*>(child))
+            {
+                block->setBounds(copy->bodyArea.toNearestInt());
+                block->setColour(juce::TextEditor::textColourId, colour);
+                block->setLineSpacing(1.25f);
+                block->setIndents(0, 0);
+            }
+    }
+
+    const int buttonY = (int)copy->bodyArea.getBottom() + 28;
+    const int height = buttonY + getAlertWindowButtonHeight() + 18;
+    const int dx = (width - alert->getWidth()) / 2;
+    alert->setBounds(alert->getBounds().withSizeKeepingCentre(width, height));
+    for (int i = 0; i < alert->getNumButtons(); ++i)
+        if (auto* button = alert->getButton(i))
+            button->setTopLeftPosition(button->getX() + dx, buttonY);
+    return alert;
+}
+
+void CubaseTheme::drawAlertBox(juce::Graphics& g, juce::AlertWindow& alert,
+                               const juce::Rectangle<int>& textArea, juce::TextLayout& textLayout)
+{
+    auto* copy = dynamic_cast<AlertCopy*>(alert.getProperties()[alertCopyKey].getObject());
+    if (copy == nullptr || (alert.containsAnyExtraComponents() && !copy->scrollable))
+        return juce::LookAndFeel_V4::drawAlertBox(g, alert, textArea, textLayout);
+
+    const auto bounds = alert.getLocalBounds().toFloat().reduced(0.5f);
+    g.setColour(alert.findColour(juce::AlertWindow::backgroundColourId));
+    g.fillRoundedRectangle(bounds, 4.0f);
+    g.setColour(alert.findColour(juce::AlertWindow::outlineColourId));
+    g.drawRoundedRectangle(bounds, 4.0f, 1.0f);
+
+    // Keep the status symbol in its own column, clear of both lines of text.
+    const auto type = alert.getAlertType();
+    if (type != juce::MessageBoxIconType::NoIcon)
+    {
+        const bool warning = type == juce::MessageBoxIconType::WarningIcon;
+        const auto colour = warning ? accentOrange() : accentCyan();
+        const juce::Rectangle<float> symbol(20.0f, 20.0f, 32.0f, 32.0f);
+        g.setColour(colour);
+        g.fillEllipse(symbol);
+        g.setColour(textOn(colour));
+        g.setFont(getFont(24.0f, true));
+        g.drawText(warning ? "!" : type == juce::MessageBoxIconType::QuestionIcon ? "?" : "i",
+                   symbol, juce::Justification::centred);
+    }
+    copy->title.draw(g, copy->titleArea);
+    if (!copy->scrollable)
+        copy->body.draw(g, copy->bodyArea);
+}
+
 void CubaseTheme::drawPopupMenuItem(juce::Graphics& g, const juce::Rectangle<int>& area, bool isSeparator,
                                    bool isActive, bool isHighlighted, bool isTicked, bool,
                                    const juce::String& text, const juce::String& shortcutKeyText,
@@ -930,16 +1076,19 @@ void CubaseTheme::drawPopupMenuItem(juce::Graphics& g, const juce::Rectangle<int
     textRect.removeFromLeft(leftOffset);
     textRect.removeFromRight(8);
 
-    g.setColour(textColour);
-    g.setFont(getFont(12.0f, isTicked));
-    g.drawFittedText(text, textRect, juce::Justification::centredLeft, 1);
-
     if (shortcutKeyText.isNotEmpty())
     {
+        const auto shortcutFont = getFont(11.0f);
+        const int shortcutWidth = juce::GlyphArrangement::getStringWidthInt(shortcutFont, shortcutKeyText) + 2;
+        const auto shortcutRect = textRect.removeFromRight(std::min(shortcutWidth, textRect.getWidth() / 2));
+        textRect.removeFromRight(10);
         g.setColour(isHighlighted ? getReadableTextColor(accentBlue()).withAlpha(0.85f) : textSecondary());
-        g.setFont(getFont(11.0f, false));
-        g.drawFittedText(shortcutKeyText, textRect, juce::Justification::centredRight, 1);
+        g.setFont(shortcutFont);
+        g.drawFittedText(shortcutKeyText, shortcutRect, juce::Justification::centredRight, 1, 0.9f);
     }
+    g.setColour(textColour);
+    g.setFont(getFont(12.0f, isTicked));
+    g.drawFittedText(text, textRect, juce::Justification::centredLeft, 1, 0.9f);
 }
 
 void CubaseTheme::drawScrollbar(juce::Graphics& g, juce::ScrollBar&, int x, int y, int width, int height,
@@ -1089,8 +1238,9 @@ void CubaseTheme::drawButtonText(juce::Graphics& g, juce::TextButton& button, bo
     else
     {
         g.setFont(getFont(bounds.getHeight() < 24 ? 11.5f : 12.0f, false));
-        // Use gentle 2px horizontal margin and NEVER force ellipsis truncation on buttons
-        g.drawText(text, bounds.reduced(2, 0), juce::Justification::centred, false);
+        // Tall actions in the narrow inspector have space for a second line.
+        g.drawFittedText(text, bounds.reduced(2, 0), juce::Justification::centred,
+                         bounds.getHeight() >= 30 ? 2 : 1, 0.92f);
     }
 }
 
@@ -1122,9 +1272,10 @@ void CubaseTheme::drawLabel (juce::Graphics& g, juce::Label& label)
                 bg = bgPanel();
         }
 
-        // Only enforce high-contrast fallback if the configured color genuinely collides with the background
-        if (getContrastRatio(bg, textColour) < 2.5f)
-            textColour = getReadableTextColor(bg);
+        // AlertWindow exposes its message to screen readers through a transparent
+        // Label. A contrast correction must never paint that second copy.
+        if (!textColour.isTransparent() && getContrastRatio(bg, textColour) < 2.5f)
+            textColour = getReadableTextColor(bg).withAlpha(textColour.getAlpha());
 
         g.setColour (textColour.withMultipliedAlpha (alpha));
         g.setFont (font);

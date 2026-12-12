@@ -1,4 +1,5 @@
 #include "TrackArrangerComponent.h"
+#include "ArrangerHitTest.h"
 #include "CubaseTheme.h"
 #include "EventEditors.h"
 #include "../core/Localization.h"
@@ -183,8 +184,8 @@ void TrackArrangerComponent::showAddTrackMenu()
     menu.addItem(8, "+ " + juce::String::fromUTF8(u8"音频轨 / Audio Track"));
 
     juce::Component::SafePointer<TrackArrangerComponent> safeThis(this);
-    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&btnAddTrack), [this, safeThis](int result) {
-        if (safeThis.getComponent() == nullptr) return;
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&btnAddTrack), [this, safeThis, opened = trackModel.getProjectGeneration()](int result) {
+        if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
         if (result == 1)
         {
             int count = 1;
@@ -238,7 +239,10 @@ void TrackArrangerComponent::importAudioForTrack(int trackId, double startBeat)
     if (track == nullptr || track->getType() != TrackType::Audio || track->isLocked()) return;
     juce::FileChooser chooser(juce::String::fromUTF8(u8"导入音频文件 / Import Audio"),
                              juce::File(), "*.wav;*.wave;*.aif;*.aiff;*.flac;*.mp3;*.ogg");
-    if (!chooser.browseForFileToOpen()) return;
+    const auto opened = trackModel.getProjectGeneration();
+    juce::Component::SafePointer<TrackArrangerComponent> safeThis(this);
+    if (!chooser.browseForFileToOpen() || safeThis.getComponent() == nullptr
+        || trackModel.getProjectGeneration() != opened) return;
     if (startBeat < 0.0) startBeat = audioEngine.getPlayheadBeat();
     if (!trackModel.importAudioClip(trackId, chooser.getResult(), std::max(0.0, startBeat),
                                     midiModel.getBpm(), &undoManager))
@@ -266,8 +270,14 @@ bool TrackArrangerComponent::getFileDropTarget(juce::Point<int> localPoint,
         ? std::max(0.0, xToBeat((float)localPoint.x))
         : std::max(0.0, audioEngine.getPlayheadBeat());
     if (midiModel.isSnapEnabled())
-        beat = std::max(0.0, midiModel.quantizeBeat(beat));
+        beat = std::max(0.0, midiModel.quantizeBeat(beat, &trackModel));
     return true;
+}
+
+void TrackArrangerComponent::projectWillReplace()
+{
+    finishTrackRename(false);
+    dragMode = ArrangerDragMode::None;
 }
 
 void TrackArrangerComponent::tracksChanged()
@@ -322,9 +332,9 @@ void TrackArrangerComponent::showTrackContextMenu(int trackId, juce::Point<int> 
     menu.addItem(3, tr("Move Track Up"));
     menu.addItem(4, tr("Move Track Down"));
     menu.addSeparator();
-    menu.addItem(5, tr("Delete Track"));
+    menu.addItem(5, tr("Delete Track"), !trk->isLocked());
     if (trk->getType() == TrackType::Audio)
-        menu.addItem(6, juce::String::fromUTF8(u8"导入音频文件..."));
+        menu.addItem(6, juce::String::fromUTF8(u8"导入音频文件..."), !trk->isLocked());
 
     // 16-color graphical visual palette
     static const uint32_t paletteArgbs[16] = {
@@ -341,9 +351,9 @@ void TrackArrangerComponent::showTrackContextMenu(int trackId, juce::Point<int> 
     juce::Component::SafePointer<TrackArrangerComponent> safeThis(this);
     auto colorPaletteComp = std::make_unique<TrackColorPaletteComponent>(
         paletteColors, trk->getColor(),
-        [this, safeThis, trackId](juce::Colour newCol) {
-            if (safeThis.getComponent() == nullptr) return;
-            if (auto* t = trackModel.getTrackById(trackId))
+        [this, safeThis, opened = trackModel.getProjectGeneration(), trackId](juce::Colour newCol) {
+            if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
+            if (auto* t = trackModel.getTrackById(trackId); t && !t->isLocked())
             {
                 auto oldCol = t->getColor();
                 if (oldCol != newCol)
@@ -358,7 +368,7 @@ void TrackArrangerComponent::showTrackContextMenu(int trackId, juce::Point<int> 
         });
     colorMenu.addCustomItem(100, std::move(colorPaletteComp));
     menu.addSeparator();
-    menu.addSubMenu(tr("Track Color") + " / 轨道颜色 [Alt+C]", colorMenu);
+    menu.addSubMenu(tr("Track Color") + " / 轨道颜色 [Alt+C]", colorMenu, !trk->isLocked());
 
     // Folder containment options
     std::vector<int> folderIds;
@@ -389,8 +399,8 @@ void TrackArrangerComponent::showTrackContextMenu(int trackId, juce::Point<int> 
     }
 
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1)),
-        [this, safeThis, trackId, folderIds](int result) {
-            if (safeThis.getComponent() == nullptr) return;
+        [this, safeThis, opened = trackModel.getProjectGeneration(), trackId, folderIds](int result) {
+            if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
             if (result == 1)
             {
                 showAddTrackMenu();
@@ -411,6 +421,8 @@ void TrackArrangerComponent::showTrackContextMenu(int trackId, juce::Point<int> 
             }
             else if (result == 5)
             {
+                auto* target = trackModel.getTrackById(trackId);
+                if (!target || target->isLocked()) return;
                 UndoActionHelper::performAtomic(&undoManager,
                     new DeleteTrackUndoAction(trackModel, trackId),
                     "Delete Track");
@@ -449,36 +461,25 @@ void TrackArrangerComponent::showTrackContextMenu(int trackId, juce::Point<int> 
         });
 }
 
-void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, juce::Point<int> screenPos)
+void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, juce::Point<int> screenPos, int rowY)
 {
     auto* trk = trackModel.getTrackById(trackId);
-    if (!trk) return;
+    if (!trk || trk->isLocked()) return;
 
-    int bpb = midiModel.getTimeSigNumerator();
-    double snapInterval = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
-    double snapBeat = beatPos;
-    if (midiModel.isSnapEnabled() && snapInterval > 0.0)
-        snapBeat = std::round(beatPos / snapInterval) * snapInterval;
+    const double snapBeat = midiModel.quantizeBeat(beatPos, &trackModel);
 
     juce::PopupMenu menu;
-    int64_t hitAudioClipId = -1;
+    int64_t hitId = -1;
+    juce::String markerId;
 
     if (trk->getType() == TrackType::Audio)
     {
         menu.addItem(1, juce::String::fromUTF8(u8"在此处导入音频..."), !trk->isLocked());
-        const AudioClip* hitClip = nullptr;
-        for (auto it = trk->getAudioClips().rbegin(); it != trk->getAudioClips().rend(); ++it)
+        const int index = ArrangerHitTest::block(trk->getAudioClips(), beatPos);
+        if (index >= 0)
         {
-            const auto& clip = *it;
-            if (beatPos >= clip.startBeat && beatPos <= clip.startBeat + clip.lengthBeats)
-            {
-                hitClip = &clip;
-                break;
-            }
-        }
-        if (hitClip != nullptr)
-        {
-            hitAudioClipId = hitClip->id;
+            const auto* hitClip = &trk->getAudioClips()[(size_t)index];
+            hitId = hitClip->id;
             menu.addItem(2, juce::String::fromUTF8(u8"删除音频片段"), !trk->isLocked());
             menu.addItem(3, hitClip->isMuted ? juce::String::fromUTF8(u8"取消片段静音")
                                               : juce::String::fromUTF8(u8"静音此片段"), !trk->isLocked());
@@ -490,18 +491,10 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
     {
         menu.addItem(1, tr("Add Chord Block here"));
         // Check if there is an existing chord here to delete/edit
-        int chordIdx = -1;
-        for (int i = 0; i < (int)trk->getChords().size(); ++i)
-        {
-            const auto& c = trk->getChords()[i];
-            if (beatPos >= c.startBeat && beatPos <= (c.startBeat + c.lengthBeats))
-            {
-                chordIdx = i;
-                break;
-            }
-        }
+        const int chordIdx = ArrangerHitTest::block(trk->getChords(), beatPos);
         if (chordIdx >= 0)
         {
+            hitId = trk->getChords()[(size_t)chordIdx].id;
             menu.addItem(2, tr("Edit Chord: ") + trk->getChords()[chordIdx].chordName);
             menu.addItem(3, tr("Delete Chord"));
         }
@@ -509,18 +502,10 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
     else if (trk->getType() == TrackType::Mode)
     {
         menu.addItem(1, tr("Add Mode Section here"));
-        int modeIdx = -1;
-        for (int i = 0; i < (int)trk->getModes().size(); ++i)
-        {
-            const auto& m = trk->getModes()[i];
-            if (beatPos >= m.startBeat && beatPos <= (m.startBeat + m.lengthBeats))
-            {
-                modeIdx = i;
-                break;
-            }
-        }
+        const int modeIdx = ArrangerHitTest::block(trk->getModes(), beatPos);
         if (modeIdx >= 0)
         {
+            hitId = trk->getModes()[(size_t)modeIdx].id;
             menu.addItem(2, tr("Edit Mode: ") + trk->getModes()[modeIdx].name);
             menu.addItem(3, tr("Delete Mode Section"));
         }
@@ -528,36 +513,20 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
     else if (trk->getType() == TrackType::Marker)
     {
         menu.addItem(1, tr("Add Marker / Mode Section here"));
-        int markerIdx = -1;
-        for (int i = 0; i < (int)trk->getMarkers().size(); ++i)
+        const ArrangerHitTest::MarkerLayout layout(trk->getMarkers());
+        if (const auto* marker = layout.hit(beatPos, (float)rowY, trackHeight))
         {
-            const auto& m = trk->getMarkers()[i];
-            if (beatPos >= m.startBeat && beatPos <= (m.startBeat + m.lengthBeats))
-            {
-                markerIdx = i;
-                break;
-            }
-        }
-        if (markerIdx >= 0)
-        {
+            markerId = marker->id;
             menu.addItem(2, tr("Delete Marker"));
         }
     }
     else if (trk->getType() == TrackType::TimeSignature)
     {
         menu.addItem(1, tr("Add Time Signature Change here"));
-        int sigIdx = -1;
-        for (int i = 0; i < (int)trk->getTimeSignatures().size(); ++i)
-        {
-            const auto& ts = trk->getTimeSignatures()[i];
-            if (beatPos >= ts.startBeat && beatPos <= (ts.startBeat + ts.lengthBeats))
-            {
-                sigIdx = i;
-                break;
-            }
-        }
+        const int sigIdx = ArrangerHitTest::block(trk->getTimeSignatures(), beatPos);
         if (sigIdx >= 0)
         {
+            hitId = trk->getTimeSignatures()[(size_t)sigIdx].id;
             menu.addItem(2, tr("Delete Time Signature"));
             menu.addItem(3, tr("Edit Time Signature..."));
             menu.addSeparator();
@@ -572,18 +541,10 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
     else if (trk->getType() == TrackType::Tempo)
     {
         menu.addItem(1, juce::String::fromUTF8((const char*)u8"在此处添加速度节点 (Add Tempo Point)"));
-        int tempoIdx = -1;
-        for (int i = 0; i < (int)trk->getTempoEvents().size(); ++i)
-        {
-            const auto& ev = trk->getTempoEvents()[(size_t)i];
-            if (std::abs(beatPos - ev.startBeat) <= 1.0)
-            {
-                tempoIdx = i;
-                break;
-            }
-        }
+        const int tempoIdx = ArrangerHitTest::tempo(trk->getTempoEvents(), beatPos);
         if (tempoIdx >= 0)
         {
+            hitId = trk->getTempoEvents()[(size_t)tempoIdx].id;
             menu.addItem(2, juce::String::fromUTF8((const char*)u8"删除速度节点 (Delete Tempo Point)"));
             menu.addItem(3, juce::String::fromUTF8((const char*)u8"编辑速度... (Edit Tempo...)"));
             menu.addItem(4, trk->getTempoEvents()[(size_t)tempoIdx].type == TempoTransitionType::Jump ?
@@ -594,18 +555,10 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
     else if (trk->getType() == TrackType::Instrument)
     {
         menu.addItem(1, tr("Create MIDI Part here"));
-        int clipIdx = -1;
-        for (int i = 0; i < (int)trk->getClips().size(); ++i)
-        {
-            const auto& c = trk->getClips()[i];
-            if (beatPos >= c.startBeat && beatPos <= (c.startBeat + c.lengthBeats))
-            {
-                clipIdx = i;
-                break;
-            }
-        }
+        const int clipIdx = ArrangerHitTest::block(trk->getClips(), beatPos);
         if (clipIdx >= 0)
         {
+            hitId = trk->getClips()[(size_t)clipIdx].id;
             menu.addItem(2, tr("Delete MIDI Part"));
         }
         int selCount = 0;
@@ -630,9 +583,9 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
             juce::Component::SafePointer<TrackArrangerComponent> safeColorThis(this);
             auto colorComp = std::make_unique<TrackColorPaletteComponent>(
                 paletteColors, (clipIdx >= 0 ? trk->getClips()[clipIdx].color : trk->getColor()),
-                [this, safeColorThis, trackId, clipIdx](juce::Colour chosenCol) {
-                    if (safeColorThis.getComponent() == nullptr) return;
-                    if (auto* t = trackModel.getTrackById(trackId))
+                [this, safeColorThis, opened = trackModel.getProjectGeneration(), trackId, hitId](juce::Colour chosenCol) {
+                    if (safeColorThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
+                    if (auto* t = trackModel.getTrackById(trackId); t && !t->isLocked())
                     {
                         auto before = t->getClips();
                         auto after = before;
@@ -646,10 +599,12 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                                 anySelected = true;
                             }
                         }
-                        if (!anySelected && clipIdx >= 0 && clipIdx < (int)after.size())
+                        if (!anySelected)
                         {
-                            after[clipIdx].color = chosenCol;
-                            after[clipIdx].hasCustomColor = true;
+                            auto target = std::find_if(after.begin(), after.end(), [hitId](const auto& c) { return c.id == hitId; });
+                            if (target == after.end()) return;
+                            target->color = chosenCol;
+                            target->hasCustomColor = true;
                         }
                         UndoActionHelper::performAtomic(&undoManager,
                             new ModifyClipsUndoAction(trackModel, trackId, before, after, "Clip Color"),
@@ -666,22 +621,19 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
 
     juce::Component::SafePointer<TrackArrangerComponent> safeMenuThis(this);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1)),
-        [this, safeMenuThis, trackId, snapBeat, beatPos, hitAudioClipId](int result) {
-            if (safeMenuThis.getComponent() == nullptr) return;
+        [this, safeMenuThis, opened = trackModel.getProjectGeneration(), trackId, snapBeat, hitId, markerId](int result) {
+            if (safeMenuThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
             auto* t = trackModel.getTrackById(trackId);
-            if (!t) return;
+            if (!t || t->isLocked()) return;
 
             if (t->getType() == TrackType::Audio)
             {
-                if (t->isLocked()) return;
                 if (result == 1) importAudioForTrack(trackId, snapBeat);
                 else if (result == 2)
                 {
                     auto before = t->getAudioClips();
                     auto after = before;
-                    after.erase(std::remove_if(after.begin(), after.end(), [hitAudioClipId](const AudioClip& clip) {
-                        return clip.id == hitAudioClipId;
-                    }), after.end());
+                    if (!ArrangerHitTest::eraseOne(after, hitId)) return;
                     if (after.size() != before.size())
                         UndoActionHelper::performAtomic(&undoManager,
                             new ModifyAudioClipsUndoAction(trackModel, trackId, before, after), "Delete Audio Clip");
@@ -691,7 +643,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                     auto before = t->getAudioClips();
                     auto after = before;
                     for (auto& clip : after)
-                        if (clip.id == hitAudioClipId)
+                        if (clip.id == hitId)
                         {
                             clip.isMuted = !clip.isMuted;
                             break;
@@ -703,8 +655,9 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                 {
                     juce::FileChooser chooser(juce::String::fromUTF8(u8"选择音频源文件"),
                         juce::File(), "*.wav;*.wave;*.aif;*.aiff;*.flac;*.mp3;*.ogg");
-                    if (chooser.browseForFileToOpen()
-                        && !trackModel.replaceAudioClipSource(trackId, hitAudioClipId,
+                    if (chooser.browseForFileToOpen() && safeMenuThis.getComponent() != nullptr
+                        && trackModel.getProjectGeneration() == opened
+                        && !trackModel.replaceAudioClipSource(trackId, hitId,
                             chooser.getResult(), midiModel.getBpm(), &undoManager))
                         juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
                             juce::String::fromUTF8(u8"无法关联音频"),
@@ -717,7 +670,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
             {
                 if (result == 1)
                 {
-                    double chordLen = (double)midiModel.getTimeSigNumerator();
+                    double chordLen = trackModel.getBarAtBeat(snapBeat).lengthBeats;
                     if (!trackModel.canPlaceEvent(t->getId(), snapBeat, chordLen))
                         return;
 
@@ -738,22 +691,13 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                 }
                 else if (result == 2)
                 {
-                    for (const auto& c : t->getChords())
-                    {
-                        if (beatPos >= c.startBeat && beatPos <= (c.startBeat + c.lengthBeats))
-                        {
-                            showEditChordDialog(t->getId(), c.id);
-                            break;
-                        }
-                    }
+                    showEditChordDialog(t->getId(), hitId);
                 }
                 else if (result == 3)
                 {
                     auto before = t->getChords();
                     auto after = before;
-                    after.erase(std::remove_if(after.begin(), after.end(), [beatPos](const ChordEvent& c) {
-                        return beatPos >= c.startBeat && beatPos <= (c.startBeat + c.lengthBeats);
-                    }), after.end());
+                    if (!ArrangerHitTest::eraseOne(after, hitId)) return;
 
                     if (before.size() != after.size())
                     {
@@ -767,7 +711,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
             {
                 if (result == 1)
                 {
-                    double modeLen = (double)(midiModel.getTimeSigNumerator() * 4);
+                    double modeLen = trackModel.getBarAtBeat(snapBeat).lengthBeats * 4.0;
                     if (!trackModel.canPlaceEvent(t->getId(), snapBeat, modeLen))
                         return;
 
@@ -790,22 +734,13 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                 }
                 else if (result == 2)
                 {
-                    for (const auto& m : t->getModes())
-                    {
-                        if (beatPos >= m.startBeat && beatPos <= (m.startBeat + m.lengthBeats))
-                        {
-                            showEditModeDialog(t->getId(), m.id);
-                            break;
-                        }
-                    }
+                    showEditModeDialog(t->getId(), hitId);
                 }
                 else if (result == 3)
                 {
                     auto before = t->getModes();
                     auto after = before;
-                    after.erase(std::remove_if(after.begin(), after.end(), [beatPos](const ModeEvent& m) {
-                        return beatPos >= m.startBeat && beatPos <= (m.startBeat + m.lengthBeats);
-                    }), after.end());
+                    if (!ArrangerHitTest::eraseOne(after, hitId)) return;
 
                     if (before.size() != after.size())
                     {
@@ -824,7 +759,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                     MarkerEvent m;
                     m.id = juce::String(juce::Time::currentTimeMillis());
                     m.startBeat = snapBeat;
-                    m.lengthBeats = (double)(midiModel.getTimeSigNumerator() * 4);
+                    m.lengthBeats = trackModel.getBarAtBeat(snapBeat).lengthBeats * 4.0;
                     m.name = "Section";
                     m.color = juce::Colour(0xff06b6d4);
                     after.push_back(m);
@@ -837,9 +772,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                 {
                     auto before = t->getMarkers();
                     auto after = before;
-                    after.erase(std::remove_if(after.begin(), after.end(), [beatPos](const MarkerEvent& m) {
-                        return beatPos >= m.startBeat && beatPos <= (m.startBeat + m.lengthBeats);
-                    }), after.end());
+                    if (!ArrangerHitTest::eraseOne(after, markerId)) return;
 
                     if (before.size() != after.size())
                     {
@@ -859,8 +792,8 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                     ts.id = juce::Time::currentTimeMillis();
                     ts.startBeat = snapBeat;
                     ts.lengthBeats = 16.0;
-                    ts.numerator = midiModel.getTimeSigNumerator();
-                    ts.denominator = midiModel.getTimeSigDenominator();
+                    ts.numerator = trackModel.getBarAtBeat(snapBeat).numerator;
+                    ts.denominator = trackModel.getBarAtBeat(snapBeat).denominator;
                     after.push_back(ts);
 
                     UndoActionHelper::performAtomic(&undoManager,
@@ -871,9 +804,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                 {
                     auto before = t->getTimeSignatures();
                     auto after = before;
-                    after.erase(std::remove_if(after.begin(), after.end(), [beatPos](const TimeSignatureEvent& ts) {
-                        return beatPos >= ts.startBeat && beatPos <= (ts.startBeat + ts.lengthBeats);
-                    }), after.end());
+                    if (!ArrangerHitTest::eraseOne(after, hitId)) return;
 
                     if (before.size() != after.size())
                     {
@@ -884,34 +815,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                 }
                 else if (result == 3)
                 {
-                    for (auto& ts : t->getTimeSignatures())
-                    {
-                        if (beatPos >= ts.startBeat && beatPos <= (ts.startBeat + ts.lengthBeats))
-                        {
-                            int64_t targetId = ts.id;
-                            TimeSigEditorDialog::showModal(ts, [this, safeMenuThis, trackId, targetId](int newNum, int newDen) {
-                                if (safeMenuThis.getComponent() == nullptr) return;
-                                if (auto* trkObj = trackModel.getTrackById(trackId))
-                                {
-                                    auto before = trkObj->getTimeSignatures();
-                                    auto after = before;
-                                    for (auto& item : after)
-                                    {
-                                        if (item.id == targetId)
-                                        {
-                                            item.numerator = newNum;
-                                            item.denominator = newDen;
-                                            break;
-                                        }
-                                    }
-                                    UndoActionHelper::performAtomic(&undoManager,
-                                        new ModifyTimeSignaturesUndoAction(trackModel, trackId, before, after, "Edit Time Signature"),
-                                        "Edit Time Signature");
-                                }
-                            });
-                            break;
-                        }
-                    }
+                    showEditTimeSigDialog(t->getId(), hitId);
                 }
                 else if (result == 4)
                 {
@@ -940,36 +844,30 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                 {
                     auto oldEvents = t->getTempoEvents();
                     auto newEvents = oldEvents;
-                    newEvents.erase(std::remove_if(newEvents.begin(), newEvents.end(), [beatPos](const TempoEvent& ev) {
-                        return std::abs(beatPos - ev.startBeat) <= 1.0;
-                    }), newEvents.end());
+                    if (!ArrangerHitTest::eraseOne(newEvents, hitId)) return;
                     UndoActionHelper::performAtomic(&undoManager,
                         new ModifyTempoEventsUndoAction(trackModel, t->getId(), oldEvents, newEvents, "Delete Tempo Point"),
                         "Delete Tempo Point");
                 }
                 else if (result == 3)
                 {
-                    for (const auto& ev : t->getTempoEvents())
-                    {
-                        if (std::abs(beatPos - ev.startBeat) <= 1.0)
-                        {
-                            showEditTempoDialog(t->getId(), ev.id);
-                            break;
-                        }
-                    }
+                    showEditTempoDialog(t->getId(), hitId);
                 }
                 else if (result == 4)
                 {
                     auto oldEvents = t->getTempoEvents();
                     auto newEvents = oldEvents;
+                    bool found = false;
                     for (auto& ev : newEvents)
                     {
-                        if (std::abs(beatPos - ev.startBeat) <= 1.0)
+                        if (ev.id == hitId)
                         {
+                            found = true;
                             ev.type = (ev.type == TempoTransitionType::Jump) ? TempoTransitionType::Ramp : TempoTransitionType::Jump;
                             break;
                         }
                     }
+                    if (!found) return;
                     UndoActionHelper::performAtomic(&undoManager,
                         new ModifyTempoEventsUndoAction(trackModel, t->getId(), oldEvents, newEvents, "Toggle Tempo Transition"),
                         "Toggle Tempo Transition");
@@ -979,7 +877,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
             {
                 if (result == 1)
                 {
-                    int bpb = midiModel.getTimeSigNumerator();
+                    const double bpb = trackModel.getBarAtBeat(snapBeat).lengthBeats;
                     auto before = t->getClips();
                     auto after = before;
 
@@ -1000,19 +898,8 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                 {
                     auto before = t->getClips();
                     auto after = before;
-                    bool deletedActive = false;
-                    int64_t currentActId = trackModel.getActiveClipId();
-                    for (const auto& c : before)
-                    {
-                        if (beatPos >= c.startBeat && beatPos <= (c.startBeat + c.lengthBeats))
-                        {
-                            if (c.id == currentActId)
-                                deletedActive = true;
-                        }
-                    }
-                    after.erase(std::remove_if(after.begin(), after.end(), [beatPos](const MidiClip& c) {
-                        return beatPos >= c.startBeat && beatPos <= (c.startBeat + c.lengthBeats);
-                    }), after.end());
+                    const bool deletedActive = hitId == trackModel.getActiveClipId();
+                    if (!ArrangerHitTest::eraseOne(after, hitId)) return;
 
                     if (before.size() != after.size())
                     {
@@ -1046,7 +933,7 @@ void TrackArrangerComponent::showLaneContextMenu(int trackId, double beatPos, ju
                     bool changed = false;
                     for (auto& c : after)
                     {
-                        if (c.isSelected || (beatPos >= c.startBeat && beatPos <= (c.startBeat + c.lengthBeats)))
+                        if (c.isSelected || c.id == hitId)
                         {
                             c.hasCustomColor = false;
                             c.color = t->getColor();
@@ -1180,6 +1067,25 @@ void TrackArrangerComponent::cutSelectedEvents()
     deleteSelectedEvents();
 }
 
+bool TrackArrangerComponent::canPasteEvents() const
+{
+    auto* active = trackModel.getTrackById(trackModel.getActiveTrackId());
+    auto* source = trackModel.getTrackById(arrangerClipboard.sourceTrackId);
+    auto accepts = [](const Track* t) { return t != nullptr && !t->isLocked(); };
+    auto destination = [&](TrackType type) {
+        if (active && active->getType() == type) return active;
+        if (source && source->getType() == type) return source;
+        return type == TrackType::Instrument ? trackModel.getActiveInstrumentTrack() : nullptr;
+    };
+    return (!arrangerClipboard.clips.empty() && accepts(destination(TrackType::Instrument)))
+        || (!arrangerClipboard.audioClips.empty() && accepts(destination(TrackType::Audio)))
+        || (!arrangerClipboard.chords.empty() && accepts(trackModel.getChordTrack()))
+        || (!arrangerClipboard.modes.empty() && accepts(trackModel.getModeTrack()))
+        || (!arrangerClipboard.markers.empty() && accepts(trackModel.getMarkerTrack()))
+        || (!arrangerClipboard.tempoEvents.empty() && accepts(trackModel.getTempoTrack()))
+        || (!arrangerClipboard.timeSignatures.empty() && accepts(trackModel.getTimeSignatureTrack()));
+}
+
 void TrackArrangerComponent::pasteEvents(double targetBeat)
 {
     if (targetBeat < 0.0)
@@ -1187,7 +1093,7 @@ void TrackArrangerComponent::pasteEvents(double targetBeat)
 
     double snapInt = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
     if (snapInt > 0.0)
-        targetBeat = std::round(targetBeat / snapInt) * snapInt;
+        targetBeat = midiModel.quantizeBeat(targetBeat, &trackModel);
 
     targetBeat = std::max(0.0, targetBeat);
     double offset = targetBeat - arrangerClipboard.minBeat;
@@ -1232,7 +1138,7 @@ void TrackArrangerComponent::pasteEvents(double targetBeat)
         if (!destTrack || destTrack->getType() != TrackType::Instrument)
             destTrack = trackModel.getActiveInstrumentTrack();
 
-        if (destTrack)
+        if (destTrack && !destTrack->isLocked())
         {
             auto before = destTrack->getClips();
             auto after = before;
@@ -1248,8 +1154,7 @@ void TrackArrangerComponent::pasteEvents(double targetBeat)
                     newClip.startBeat = newStart;
                     newClip.isSelected = true;
                     double beatShift = newStart - c.startBeat;
-                    for (auto& n : newClip.notes)
-                        n.startBeat += beatShift;
+                    newClip.shiftContents(beatShift);
                     after.push_back(newClip);
                     lastPastedClipId = newClip.id;
                     lastPastedTrackId = destTrack->getId();
@@ -1267,7 +1172,7 @@ void TrackArrangerComponent::pasteEvents(double targetBeat)
     if (!arrangerClipboard.chords.empty())
     {
         auto* chordTrk = trackModel.getChordTrack();
-        if (chordTrk)
+        if (chordTrk && !chordTrk->isLocked())
         {
             auto before = chordTrk->getChords();
             auto after = before;
@@ -1297,7 +1202,7 @@ void TrackArrangerComponent::pasteEvents(double targetBeat)
     if (!arrangerClipboard.modes.empty())
     {
         auto* modeTrk = trackModel.getModeTrack();
-        if (modeTrk)
+        if (modeTrk && !modeTrk->isLocked())
         {
             auto before = modeTrk->getModes();
             auto after = before;
@@ -1327,7 +1232,7 @@ void TrackArrangerComponent::pasteEvents(double targetBeat)
     if (!arrangerClipboard.markers.empty())
     {
         auto* markerTrk = trackModel.getMarkerTrack();
-        if (markerTrk)
+        if (markerTrk && !markerTrk->isLocked())
         {
             auto before = markerTrk->getMarkers();
             auto after = before;
@@ -1354,7 +1259,7 @@ void TrackArrangerComponent::pasteEvents(double targetBeat)
     if (!arrangerClipboard.timeSignatures.empty())
     {
         auto* tsTrk = trackModel.getTimeSignatureTrack();
-        if (tsTrk)
+        if (tsTrk && !tsTrk->isLocked())
         {
             auto before = tsTrk->getTimeSignatures();
             auto after = before;
@@ -1384,7 +1289,7 @@ void TrackArrangerComponent::pasteEvents(double targetBeat)
     if (!arrangerClipboard.tempoEvents.empty())
     {
         auto* tempoTrk = trackModel.getTempoTrack();
-        if (tempoTrk)
+        if (tempoTrk && !tempoTrk->isLocked())
         {
             auto before = tempoTrk->getTempoEvents();
             auto after = before;
@@ -1426,7 +1331,8 @@ void TrackArrangerComponent::deleteSelectedEvents()
 
     for (auto& t : trackModel.getTracks())
     {
-        if (t->getType() == TrackType::Audio && !t->isLocked())
+        if (t->isLocked()) continue;
+        if (t->getType() == TrackType::Audio)
         {
             auto before = t->getAudioClips();
             auto after = before;
@@ -1443,7 +1349,7 @@ void TrackArrangerComponent::deleteSelectedEvents()
             int64_t currentActiveClipId = trackModel.getActiveClipId();
             for (const auto& c : before)
             {
-                if (c.isSelected && c.id == currentActiveClipId)
+                if (c.isSelected && c.id == currentActiveClipId && t->getId() == trackModel.getActiveTrackId())
                     deletedActiveClip = true;
             }
 
@@ -1532,7 +1438,8 @@ void TrackArrangerComponent::duplicateSelectedEvents()
 
     for (auto& t : trackModel.getTracks())
     {
-        if (t->getType() == TrackType::Audio && !t->isLocked())
+        if (t->isLocked()) continue;
+        if (t->getType() == TrackType::Audio)
         {
             auto before = t->getAudioClips();
             auto after = before;
@@ -1566,8 +1473,7 @@ void TrackArrangerComponent::duplicateSelectedEvents()
                         MidiClip cl = c;
                         cl.id = juce::Time::currentTimeMillis() + (int64_t)newClips.size() + 1;
                         cl.startBeat = targetStart;
-                        for (auto& n : cl.notes)
-                            n.startBeat += c.lengthBeats;
+                        cl.shiftContents(c.lengthBeats);
                         newClips.push_back(cl);
                     }
                 }
@@ -1722,24 +1628,27 @@ void TrackArrangerComponent::duplicateSelectedEvents()
 
 void TrackArrangerComponent::mergeSelectedClips()
 {
-    bool anyMerged = false;
-    for (auto& t : trackModel.getTracks())
+    std::vector<std::pair<int, std::vector<int64_t>>> groups;
+    for (const auto& t : trackModel.getTracks())
     {
-        if (t->getType() == TrackType::Instrument)
+        if (t->getType() != TrackType::Instrument || t->isLocked()) continue;
+        std::vector<int64_t> ids;
+        for (const auto& clip : t->getClips())
+            if (clip.isSelected) ids.push_back(clip.id);
+        if (ids.size() < 2) continue;
+        if (t->mergeWouldUnmuteChannelEvents(ids))
         {
-            std::vector<int64_t> selIds;
-            for (const auto& c : t->getClips())
-            {
-                if (c.isSelected)
-                    selIds.push_back(c.id);
-            }
-            if (selIds.size() >= 2)
-            {
-                if (trackModel.mergeClips(t->getId(), selIds, &undoManager))
-                    anyMerged = true;
-            }
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                tr("Cannot merge MIDI parts"),
+                tr("Merging would unmute MIDI messages. Select parts with the same mute state."));
+            return;
         }
+        groups.emplace_back(t->getId(), std::move(ids));
     }
+
+    bool anyMerged = false;
+    for (const auto& [id, parts] : groups)
+        anyMerged |= trackModel.mergeClips(id, parts, &undoManager);
     if (anyMerged)
     {
         trackModel.triggerTracksChanged();
@@ -1855,10 +1764,11 @@ void TrackArrangerComponent::showColorPickerForCurrentSelection()
         juce::PopupMenu menu;
         auto colorComp = std::make_unique<TrackColorPaletteComponent>(
             paletteColors, CubaseTheme::accentBlue(),
-            [this, safeThis](juce::Colour chosenCol) {
-                if (safeThis.getComponent() == nullptr) return;
+            [this, safeThis, opened = trackModel.getProjectGeneration()](juce::Colour chosenCol) {
+                if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
                 for (auto& trk : trackModel.getTracks())
                 {
+                    if (trk->isLocked()) continue;
                     for (auto& c : trk->getClips())
                     {
                         if (c.isSelected)
@@ -1881,12 +1791,13 @@ void TrackArrangerComponent::showColorPickerForCurrentSelection()
         menu.addItem(101, juce::String::fromUTF8(u8"跟随所属轨道颜色 (Reset to Track Color)"));
 
         menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(mousePos.x, mousePos.y, 1, 1)),
-            [this, safeThis](int result) {
-                if (safeThis.getComponent() == nullptr) return;
+            [this, safeThis, opened = trackModel.getProjectGeneration()](int result) {
+                if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
                 if (result == 101)
                 {
                     for (auto& trk : trackModel.getTracks())
                     {
+                        if (trk->isLocked()) continue;
                         for (auto& c : trk->getClips())
                         {
                             if (c.isSelected)
@@ -1925,11 +1836,11 @@ void TrackArrangerComponent::showColorPickerForCurrentSelection()
             juce::PopupMenu menu;
             auto colorComp = std::make_unique<TrackColorPaletteComponent>(
                 paletteColors, currentTrackCol,
-                [this, safeThis, targetTrackIds](juce::Colour newCol) {
-                    if (safeThis.getComponent() == nullptr) return;
+                [this, safeThis, opened = trackModel.getProjectGeneration(), targetTrackIds](juce::Colour newCol) {
+                    if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
                     for (int tid : targetTrackIds)
                     {
-                        if (auto* t = trackModel.getTrackById(tid))
+                        if (auto* t = trackModel.getTrackById(tid); t && !t->isLocked())
                         {
                             t->setColor(newCol);
                         }
@@ -1949,7 +1860,7 @@ bool TrackArrangerComponent::keyPressed(const juce::KeyPress& key)
     if (KeyCommandManager::getInstance().matches(Cmd_DeleteTrack, key))
     {
         const int trackId = trackModel.getActiveTrackId();
-        if (trackModel.getTrackById(trackId) != nullptr)
+        if (auto* track = trackModel.getTrackById(trackId); track && !track->isLocked())
             UndoActionHelper::performAtomic(&undoManager,
                 new DeleteTrackUndoAction(trackModel, trackId), "Delete Track");
         return true;
@@ -2091,7 +2002,7 @@ void TrackArrangerComponent::timerCallback()
         updateScrollBar();
 
         double b = xToBeat((float)lastRulerMousePos.x);
-        double qb = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(b) : b;
+        double qb = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(b, &trackModel) : b;
         audioEngine.setPlayheadBeat(std::max(0.0, qb));
         repaint();
     }
@@ -2145,8 +2056,24 @@ double TrackArrangerComponent::xToBeat(float x) const
     return (relX / pixelsPerBeat) + scrollBeats;
 }
 
+void TrackArrangerComponent::revealActiveTrack()
+{
+    const auto visible = trackModel.getVisibleTracks();
+    const int height = getHeight() - rulerHeight - 40;
+    if (height <= 0 || isMouseButtonDown()) return;
+    const auto position = std::find_if(visible.begin(), visible.end(), [&](const auto* track) {
+        return track->getId() == trackModel.getActiveTrackId();
+    });
+    if (position == visible.end()) return;
+    const int y = (int)std::distance(visible.begin(), position) * trackHeight;
+    if (y < scrollTrackY) scrollTrackY = y;
+    else if (y + trackHeight > scrollTrackY + height) scrollTrackY = std::max(y + trackHeight - height, 0);
+    scrollTrackY = std::clamp(scrollTrackY, 0, std::max(0, (int)visible.size() * trackHeight - height));
+}
+
 void TrackArrangerComponent::resized()
 {
+    revealActiveTrack();
     int scrollbarH = 16;
     btnAddTrack.setBounds(8, getHeight() - 32, headerWidth - 16, 24);
     horizontalScrollBar.setBounds(headerWidth, getHeight() - scrollbarH, getWidth() - headerWidth, scrollbarH);
@@ -2267,8 +2194,15 @@ void TrackArrangerComponent::paint(juce::Graphics& g)
     int y = rulerHeight - scrollTrackY;
     auto tracks = trackModel.getVisibleTracks();
 
-    for (int idx = 0; idx < (int)tracks.size(); ++idx)
+    for (int idx = 0; idx < (int)tracks.size(); ++idx, y += trackHeight)
     {
+        if (y + trackHeight <= rulerHeight) continue;
+        if (y >= h - 16) break;
+        // The fixed ruler, add-track button and scrollbar are outside the
+        // scrollable rows. Clip even partially visible track headers.
+        juce::Graphics::ScopedSaveState rowState(g);
+        g.reduceClipRegion(0, rulerHeight, w, h - rulerHeight - 16);
+        g.excludeClipRegion({ 0, h - 40, headerWidth, 40 });
         const auto* trk = tracks[idx];
         auto headerArea = juce::Rectangle<int>(0, y, headerWidth, trackHeight);
         auto laneArea   = juce::Rectangle<int>(headerWidth, y, w - headerWidth, trackHeight);
@@ -2440,7 +2374,8 @@ void TrackArrangerComponent::paint(juce::Graphics& g)
                 // Sub-lines inside this bar based on active Snap interval
                 if (barSkip <= 1 && (double)pixelsPerBeat >= 10.0)
                 {
-                    double snapStep = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 1.0;
+                    double snapStep = midiModel.isSnapEnabled()
+                        ? (midiModel.getSnapDivision() == SnapDivision::Bar ? bar.lengthBeats : midiModel.getSnapBeatInterval()) : 1.0;
                     if ((double)pixelsPerBeat * snapStep >= 3.0)
                     {
                         if (midiModel.isSnapTriplet())
@@ -2736,53 +2671,8 @@ void TrackArrangerComponent::paint(juce::Graphics& g)
             }
             else if (trk->getType() == TrackType::Marker)
             {
-                // Compute stratified overlapping layers for markers
-                auto& markersList = const_cast<std::vector<MarkerEvent>&>(trk->getMarkers());
-                TrackModel::computeMarkerStackLayers(markersList);
-
-                // Compute maxLayer for each marker among all markers it intersects with
-                std::vector<int> totalLayersForMarker(markersList.size(), 1);
-                for (size_t i = 0; i < markersList.size(); ++i)
-                {
-                    int maxL = markersList[i].stackLayer;
-                    for (size_t j = 0; j < markersList.size(); ++j)
-                    {
-                        if (i == j) continue;
-                        double a1 = markersList[i].startBeat;
-                        double a2 = a1 + markersList[i].lengthBeats;
-                        double b1 = markersList[j].startBeat;
-                        double b2 = b1 + markersList[j].lengthBeats;
-                        if (std::max(a1, b1) < std::min(a2, b2) - 0.001)
-                        {
-                            maxL = std::max(maxL, markersList[j].stackLayer);
-                        }
-                    }
-                    totalLayersForMarker[i] = maxL + 1;
-                }
-
-                // If any two markers overlap, ensure they share the max layer count of the connected cluster
-                bool changed = true;
-                while (changed)
-                {
-                    changed = false;
-                    for (size_t i = 0; i < markersList.size(); ++i)
-                    {
-                        for (size_t j = 0; j < markersList.size(); ++j)
-                        {
-                            if (i == j) continue;
-                            double a1 = markersList[i].startBeat;
-                            double a2 = a1 + markersList[i].lengthBeats;
-                            double b1 = markersList[j].startBeat;
-                            double b2 = b1 + markersList[j].lengthBeats;
-                            if (std::max(a1, b1) < std::min(a2, b2) - 0.001)
-                            {
-                                int commonMax = std::max(totalLayersForMarker[i], totalLayersForMarker[j]);
-                                if (totalLayersForMarker[i] != commonMax) { totalLayersForMarker[i] = commonMax; changed = true; }
-                                if (totalLayersForMarker[j] != commonMax) { totalLayersForMarker[j] = commonMax; changed = true; }
-                            }
-                        }
-                    }
-                }
+                const ArrangerHitTest::MarkerLayout layout(trk->getMarkers());
+                const auto& markersList = layout.markers;
 
                 // Sort indices so lower stack layers draw first and higher stack layers draw on top
                 std::vector<size_t> indices(markersList.size());
@@ -2798,13 +2688,9 @@ void TrackArrangerComponent::paint(juce::Graphics& g)
                     float x2 = beatToX(m.startBeat + m.lengthBeats);
                     float itemW = std::max(4.0f, x2 - x1);
 
-                    // Equal height division for overlapping layers
-                    int totalL = std::max(1, totalLayersForMarker[idxVal]);
-                    float availH = (float)(trackHeight - 8);
-                    float gap = 2.0f;
-                    float slotH = std::max(14.0f, (availH - (float)(totalL - 1) * gap) / (float)totalL);
-                    float layerY = (float)y + 4.0f + (float)m.stackLayer * (slotH + gap);
-
+                    const auto slot = layout.slot(idxVal, trackHeight);
+                    const float layerY = (float)y + slot.getStart();
+                    const float slotH = slot.getLength() + 1.0f;
                     auto markerRect = juce::Rectangle<float>(x1 + 1.0f, layerY, itemW - 2.0f, slotH - 1.0f);
                     g.setColour(m.isSelected ? m.color.withAlpha(0.85f) : m.color.withAlpha(0.60f));
                     g.fillRoundedRectangle(markerRect, 3.0f);
@@ -2822,6 +2708,7 @@ void TrackArrangerComponent::paint(juce::Graphics& g)
 
                     // Marker Flag icon & Chinese text
                     g.setColour(juce::Colours::white);
+                    if (slotH < 9.0f) continue;
                     g.setFont(CubaseTheme::getFont(std::min(10.0f, slotH - 3.0f), true));
                     g.drawText(juce::String::fromUTF8(u8"⚑ ") + m.name, markerRect.toNearestInt(), juce::Justification::centredLeft);
                 }
@@ -3034,8 +2921,6 @@ void TrackArrangerComponent::paint(juce::Graphics& g)
         // Row Separator
         g.setColour(CubaseTheme::borderSubtle());
         g.drawHorizontalLine(y + trackHeight - 1, 0.0f, (float)w);
-
-        y += trackHeight;
     }
 
     // Visual Alt+Drag Ghost Preview Box (Render all selected items simultaneously)
@@ -3405,7 +3290,7 @@ bool TrackArrangerComponent::splitEventAt(Track& track, double clickBeat,
 {
     if (track.isLocked() || !std::isfinite(clickBeat)) return false;
     const double interval = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
-    const double snapped = interval > 0.0 ? std::round(clickBeat / interval) * interval : clickBeat;
+    const double snapped = interval > 0.0 ? midiModel.quantizeBeat(clickBeat, &trackModel) : clickBeat;
     auto cutWithin = [&](double start, double length) {
         const auto valid = [=](double beat) {
             return beat > start + 0.01 && beat < start + length - 0.01;
@@ -3661,7 +3546,7 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
         float loopX1 = beatToX(midiModel.getLoopStart());
         float loopX2 = beatToX(midiModel.getLoopEnd());
         double clickedBeat = std::max(0.0, xToBeat((float)e.x));
-        double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(clickedBeat) : clickedBeat;
+        double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(clickedBeat, &trackModel) : clickedBeat;
 
         // 1. Hover/Drag existing locator handles
         if (std::abs(e.x - loopX1) <= 6.0f && std::abs(e.x - loopX2) <= 6.0f)
@@ -3735,16 +3620,17 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
 
         if (e.mods.isPopupMenu())
         {
-            showLaneContextMenu(trk->getId(), clickBeat, e.getScreenPosition());
+            showLaneContextMenu(trk->getId(), clickBeat, e.getScreenPosition(), e.y - trackY);
             return;
         }
 
-        double snapInterval = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
-        double snapBeat = clickBeat;
-        if (midiModel.isSnapEnabled() && snapInterval > 0.0)
-            snapBeat = std::round(clickBeat / snapInterval) * snapInterval;
+        const double snapBeat = midiModel.quantizeBeat(clickBeat, &trackModel);
+        const double snapInterval = midiModel.isSnapEnabled()
+            ? midiModel.getSnapBeatIntervalAt(snapBeat, trackModel) : 0.0;
         float thresholdBeats = 10.0f / pixelsPerBeat;
         dragMouseDownPos = e.getPosition();
+
+        if (trk->isLocked() && (e.mods.isAltDown() || midiModel.getCurrentTool() != ToolType::Select)) return;
 
         // Arranger Tool Responses: Erase, Split, Mute, Draw
         if (midiModel.getCurrentTool() == ToolType::Erase && !e.mods.isAltDown())
@@ -3753,9 +3639,9 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
             {
                 auto before = trk->getClips();
                 auto after = before;
-                after.erase(std::remove_if(after.begin(), after.end(), [clickBeat](const MidiClip& c) {
-                    return clickBeat >= c.startBeat && clickBeat <= c.startBeat + c.lengthBeats;
-                }), after.end());
+                const int hit = ArrangerHitTest::block(after, clickBeat);
+                if (hit < 0) return;
+                after.erase(after.begin() + hit);
                 if (before.size() != after.size())
                 {
                     UndoActionHelper::performAtomic(&undoManager,
@@ -3769,9 +3655,9 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
             {
                 auto before = trk->getChords();
                 auto after = before;
-                after.erase(std::remove_if(after.begin(), after.end(), [clickBeat](const ChordEvent& c) {
-                    return clickBeat >= c.startBeat && clickBeat <= c.startBeat + c.lengthBeats;
-                }), after.end());
+                const int hit = ArrangerHitTest::block(after, clickBeat);
+                if (hit < 0) return;
+                after.erase(after.begin() + hit);
                 if (before.size() != after.size())
                 {
                     UndoActionHelper::performAtomic(&undoManager,
@@ -3785,9 +3671,9 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
             {
                 auto before = trk->getModes();
                 auto after = before;
-                after.erase(std::remove_if(after.begin(), after.end(), [clickBeat](const ModeEvent& m) {
-                    return clickBeat >= m.startBeat && clickBeat <= m.startBeat + m.lengthBeats;
-                }), after.end());
+                const int hit = ArrangerHitTest::block(after, clickBeat);
+                if (hit < 0) return;
+                after.erase(after.begin() + hit);
                 if (before.size() != after.size())
                 {
                     UndoActionHelper::performAtomic(&undoManager,
@@ -3801,9 +3687,9 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
             {
                 auto before = trk->getMarkers();
                 auto after = before;
-                after.erase(std::remove_if(after.begin(), after.end(), [clickBeat](const MarkerEvent& m) {
-                    return clickBeat >= m.startBeat && clickBeat <= m.startBeat + m.lengthBeats;
-                }), after.end());
+                const ArrangerHitTest::MarkerLayout layout(before);
+                const auto* hit = layout.hit(clickBeat, (float)(e.y - trackY), trackHeight);
+                if (hit == nullptr || !ArrangerHitTest::eraseOne(after, hit->id)) return;
                 if (before.size() != after.size())
                 {
                     UndoActionHelper::performAtomic(&undoManager,
@@ -3826,23 +3712,22 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
         {
             if (trk->getType() == TrackType::Instrument)
             {
-                for (auto& clip : trk->getClips())
-                {
-                    if (clickBeat >= clip.startBeat && clickBeat <= clip.startBeat + clip.lengthBeats)
-                    {
-                        clip.isMuted = !clip.isMuted;
-                        trackModel.triggerTracksChanged();
-                        repaint();
-                        return;
-                    }
-                }
+                auto& clips = trk->getClips();
+                const int hit = ArrangerHitTest::block(clips, clickBeat);
+                if (hit < 0) return;
+                auto after = clips;
+                after[(size_t)hit].isMuted = !after[(size_t)hit].isMuted;
+                UndoActionHelper::performAtomic(&undoManager,
+                    new ModifyClipsUndoAction(trackModel, trk->getId(), clips, after, "Mute MIDI Part"),
+                    "Mute MIDI Part");
+                repaint();
             }
             return;
         }
 
         if (midiModel.getCurrentTool() == ToolType::Draw && !e.mods.isAltDown())
         {
-            double defaultLen = snapInterval > 0.0 ? snapInterval : (double)midiModel.getTimeSigNumerator();
+            double defaultLen = snapInterval > 0.0 ? snapInterval : trackModel.getBarAtBeat(snapBeat).lengthBeats;
             if (defaultLen <= 0.0) defaultLen = 4.0;
 
             if (trk->getType() == TrackType::Instrument)
@@ -3909,6 +3794,7 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
             selectedDragSnapshots.clear();
             for (const auto& t : trackModel.getTracks())
             {
+                if (t->isLocked()) continue;
                 if (t->getType() == TrackType::Audio)
                 {
                     for (const auto& clip : t->getAudioClips())
@@ -4189,10 +4075,11 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
         else if (trk->getType() == TrackType::Marker)
         {
             auto& markers = trk->getMarkers();
-            for (int i = (int)markers.size() - 1; i >= 0; --i)
+            const ArrangerHitTest::MarkerLayout layout(markers);
+            const auto* hit = layout.hit(clickBeat, (float)(e.y - trackY), trackHeight, thresholdBeats);
+            for (auto& m : markers)
             {
-                auto& m = markers[i];
-                if (clickBeat >= m.startBeat - thresholdBeats && clickBeat <= (m.startBeat + m.lengthBeats + thresholdBeats))
+                if (hit != nullptr && m.id == hit->id)
                 {
                     draggedTrackId = trk->getId();
                     draggedItemStringId = m.id;
@@ -4362,7 +4249,7 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
         // 2. SECOND: Click on EMPTY SPACE with Alt Down -> Draw / Create new item
         if (e.mods.isAltDown())
         {
-            int bpb = midiModel.getTimeSigNumerator();
+            const double bpb = trackModel.getBarAtBeat(snapBeat).lengthBeats;
             if (trk->getType() == TrackType::Instrument)
             {
                 if (!trackModel.canPlaceEvent(trk->getId(), snapBeat, (double)bpb))
@@ -4483,8 +4370,8 @@ void TrackArrangerComponent::mouseDown(const juce::MouseEvent& e)
                 TimeSignatureEvent ts;
                 ts.id = juce::Time::currentTimeMillis();
                 ts.startBeat = snapBeat;
-                ts.numerator = midiModel.getTimeSigNumerator();
-                ts.denominator = midiModel.getTimeSigDenominator();
+                ts.numerator = trackModel.getBarAtBeat(snapBeat).numerator;
+                ts.denominator = trackModel.getBarAtBeat(snapBeat).denominator;
                 ts.color = juce::Colour(0xff8b5cf6);
 
                 auto newSigs = oldSigs;
@@ -4540,13 +4427,12 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
 {
     if (dragMode == ArrangerDragMode::MoveAudioClip)
     {
-        if (auto* track = trackModel.getTrackById(draggedTrackId))
+        if (auto* track = trackModel.getTrackById(draggedTrackId); track && !track->isLocked())
         {
             double delta = xToBeat((float)e.x) - dragStartBeat;
             if (midiModel.isSnapEnabled() && !e.mods.isCtrlDown())
             {
-                const double interval = midiModel.getSnapBeatInterval();
-                delta = snapDraggedItemDelta(itemInitialStartBeat, delta, interval);
+                delta = midiModel.quantizeBeat(itemInitialStartBeat + delta, &trackModel) - itemInitialStartBeat;
             }
             for (auto& clip : track->getAudioClips())
                 if (clip.id == draggedItemId)
@@ -4585,7 +4471,7 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
     {
         lastRulerMousePos = e.getPosition();
         double b = xToBeat((float)e.x);
-        double qb = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(b) : b;
+        double qb = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(b, &trackModel) : b;
         audioEngine.setPlayheadBeat(std::max(0.0, qb));
 
         const int edgeMargin = 36;
@@ -4609,7 +4495,7 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
     if (dragMode == ArrangerDragMode::RulerLeftLocator || dragMode == ArrangerDragMode::RulerRightLocator)
     {
         double currentBeat = std::max(0.0, xToBeat((float)e.x));
-        double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(currentBeat) : currentBeat;
+        double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(currentBeat, &trackModel) : currentBeat;
         double newStart = std::max(0.0, std::min(qBeat, stationaryLocatorBeat));
         double newEnd = std::max(0.0, std::max(qBeat, stationaryLocatorBeat));
         midiModel.setLoopRange(newStart, newEnd);
@@ -4634,11 +4520,13 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
     if (isCreatingItemWithAlt && creatingTrackId >= 0)
     {
         double currentBeat = xToBeat((float)e.x);
-        double snapInterval = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
+        double snapInterval = midiModel.isSnapEnabled() ? midiModel.getSnapBeatIntervalAt(creatingStartBeat, trackModel) : 0.0;
         double minLen = (midiModel.isSnapEnabled() && snapInterval > 0.0) ? snapInterval : 1.0;
         double len = std::max(minLen, currentBeat - creatingStartBeat);
         if (midiModel.isSnapEnabled() && snapInterval > 0.0)
-            len = std::max(minLen, std::ceil(len / snapInterval) * snapInterval);
+            len = midiModel.getSnapDivision() == SnapDivision::Bar
+                ? std::max(minLen, trackModel.getBarAtBeat(std::max(0.0, currentBeat - 0.0002)).endBeat - creatingStartBeat)
+                : std::max(minLen, std::ceil(len / snapInterval) * snapInterval);
 
         if (auto* trk = trackModel.getTrackById(creatingTrackId))
         {
@@ -4756,6 +4644,8 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
         return;
     }
 
+    if (auto* track = trackModel.getTrackById(draggedTrackId); track && track->isLocked()) return;
+
     // 3. Move / Resize items with live preview
     double currentBeat = xToBeat((float)e.x);
     double snapInterval = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
@@ -4773,7 +4663,7 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
     else if (midiModel.isSnapEnabled() && snapInterval > 0.0)
     {
         delta = (isMovingAny || dragMode == ArrangerDragMode::MoveTempoPoint)
-            ? snapDraggedItemDelta(itemInitialStartBeat, delta, snapInterval)
+            ? midiModel.quantizeBeat(itemInitialStartBeat + delta, &trackModel) - itemInitialStartBeat
             : std::round(delta / snapInterval) * snapInterval;
     }
 
@@ -4788,7 +4678,7 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
         if (hoverIdx >= 0 && hoverIdx < (int)visTracks.size())
         {
             auto* hoverTrk = visTracks[hoverIdx];
-            if (hoverTrk->getType() == trk->getType())
+            if (!hoverTrk->isLocked() && hoverTrk->getType() == trk->getType())
             {
                 dragTargetTrackId = hoverTrk->getId();
             }
@@ -4867,7 +4757,7 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
             }
 
             delta = clampDraggedItemDelta(itemInitialStartBeat, delta, minDelta, maxDelta,
-                midiModel.isSnapEnabled() && !e.mods.isCtrlDown() ? snapInterval : 0.0);
+                midiModel.isSnapEnabled() && !e.mods.isCtrlDown() && midiModel.getSnapDivision() != SnapDivision::Bar ? snapInterval : 0.0);
 
             for (const auto& s : selectedDragSnapshots)
             {
@@ -4957,7 +4847,7 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
                         c.startBeat = itemInitialStartBeat + clampDraggedItemDelta(
                             itemInitialStartBeat, delta, prevEnd - itemInitialStartBeat,
                             maxStart - itemInitialStartBeat,
-                            midiModel.isSnapEnabled() && !e.mods.isCtrlDown() ? snapInterval : 0.0);
+                            midiModel.isSnapEnabled() && !e.mods.isCtrlDown() && midiModel.getSnapDivision() != SnapDivision::Bar ? snapInterval : 0.0);
                         break;
                     }
                 }
@@ -4982,7 +4872,7 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
                         md.startBeat = itemInitialStartBeat + clampDraggedItemDelta(
                             itemInitialStartBeat, delta, prevEnd - itemInitialStartBeat,
                             maxStart - itemInitialStartBeat,
-                            midiModel.isSnapEnabled() && !e.mods.isCtrlDown() ? snapInterval : 0.0);
+                            midiModel.isSnapEnabled() && !e.mods.isCtrlDown() && midiModel.getSnapDivision() != SnapDivision::Bar ? snapInterval : 0.0);
                         break;
                     }
                 }
@@ -5178,7 +5068,7 @@ void TrackArrangerComponent::mouseDrag(const juce::MouseEvent& e)
         if (!e.mods.isCtrlDown() && midiModel.isSnapEnabled())
         {
             double snapInt = midiModel.getSnapBeatInterval();
-            if (snapInt > 0.0) delta = snapDraggedItemDelta(itemInitialStartBeat, delta, snapInt);
+            if (snapInt > 0.0) delta = midiModel.quantizeBeat(itemInitialStartBeat + delta, &trackModel) - itemInitialStartBeat;
             else delta = std::round(delta);
         }
         altGhostStartBeat = std::max(0.0, itemInitialStartBeat + delta);
@@ -5312,6 +5202,11 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
         dragTrackTargetIndex = -1;
         repaint();
     }
+    else if (const auto* source = trackModel.getTrackById(draggedTrackId); source && source->isLocked())
+    {
+        // Selection on locked lanes is allowed, committing a drag is not.
+        dragMode = ArrangerDragMode::None;
+    }
     else if (dragMode == ArrangerDragMode::AltDuplicateItem && draggedTrackId >= 0)
     {
         const int dragDistance = (e.getPosition() - dragMouseDownPos).getDistanceFromOrigin();
@@ -5339,7 +5234,7 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
             for (const auto& s : selectedDragSnapshots)
             {
                 auto* t = trackModel.getTrackById(s.trackId);
-                if (!t) continue;
+                if (!t || t->isLocked()) continue;
                 double newStart = std::max(0.0, s.initialStartBeat + shift);
 
                 if (s.trackType == TrackType::Audio)
@@ -5387,8 +5282,7 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                         cloneClip.startBeat = newStart;
                         cloneClip.isSelected = true;
                         double noteShift = newStart - s.initialStartBeat;
-                        for (auto& n : cloneClip.notes)
-                            n.startBeat += noteShift;
+                        cloneClip.shiftContents(noteShift);
 
                         auto afterClips = beforeClips;
                         for (auto& oldC : afterClips) oldC.isSelected = false;
@@ -5543,7 +5437,8 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
             {
                 auto* srcTrk = trackModel.getTrackById(draggedTrackId);
                 auto* dstTrk = trackModel.getTrackById(dragTargetTrackId);
-                if (srcTrk && dstTrk && srcTrk->getType() == dstTrk->getType())
+                if (srcTrk && dstTrk && !srcTrk->isLocked() && !dstTrk->isLocked()
+                    && srcTrk->getType() == dstTrk->getType())
                 {
                     if (srcTrk->getType() == TrackType::Instrument)
                     {
@@ -5575,8 +5470,7 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                                         double shift = movedClip.startBeat - s.initialStartBeat;
                                         if (std::abs(shift) > 0.0001)
                                         {
-                                            for (auto& n : movedClip.notes)
-                                                n.startBeat += shift;
+                                            movedClip.shiftContents(shift);
                                         }
                                         break;
                                     }
@@ -5741,8 +5635,7 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                                 double shift = c.startBeat - s.initialStartBeat;
                                 if (std::abs(shift) > 0.0001)
                                 {
-                                    for (auto& n : c.notes)
-                                        n.startBeat += shift;
+                                    c.shiftContents(shift);
                                     if (c.id == trackModel.getActiveClipId())
                                         midiModel.setAllNotes(c.notes, false);
                                 }
@@ -5779,7 +5672,7 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                                 {
                                     anyChanged = true;
                                     bc.startBeat = s.initialStartBeat;
-                                    for (auto& n : bc.notes) n.startBeat -= shift;
+                                    bc.shiftContents(-shift);
                                 }
                                 break;
                             }
@@ -5933,7 +5826,7 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                         {
                             if (c.id == draggedItemId && dragMode == ArrangerDragMode::MoveClip && std::abs(shift) > 0.0001)
                             {
-                                for (auto& n : c.notes) n.startBeat += shift;
+                                c.shiftContents(shift);
                                 if (c.id == trackModel.getActiveClipId())
                                     midiModel.setAllNotes(c.notes, false);
                                 break;
@@ -5949,7 +5842,7 @@ void TrackArrangerComponent::mouseUp(const juce::MouseEvent& e)
                                 c.lengthBeats = itemInitialLengthBeats;
                                 if (dragMode == ArrangerDragMode::MoveClip && std::abs(shift) > 0.0001)
                                 {
-                                    for (auto& n : c.notes) n.startBeat -= shift;
+                                    c.shiftContents(-shift);
                                 }
                                 break;
                             }
@@ -6179,6 +6072,7 @@ void TrackArrangerComponent::mouseDoubleClick(const juce::MouseEvent& e)
         if (trkIdx >= 0 && trkIdx < (int)visTracks.size())
         {
             auto* trk = visTracks[trkIdx];
+            if (trk->isLocked() && trk->getType() != TrackType::Instrument) return;
             double clickBeat = xToBeat((float)e.x);
 
             if (trk->getType() == TrackType::Audio)
@@ -6193,7 +6087,7 @@ void TrackArrangerComponent::mouseDoubleClick(const juce::MouseEvent& e)
                 if (!hitExisting)
                 {
                     const double interval = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
-                    const double start = interval > 0.0 ? std::round(clickBeat / interval) * interval : clickBeat;
+                    const double start = interval > 0.0 ? midiModel.quantizeBeat(clickBeat, &trackModel) : clickBeat;
                     importAudioForTrack(trk->getId(), std::max(0.0, start));
                 }
             }
@@ -6209,11 +6103,11 @@ void TrackArrangerComponent::mouseDoubleClick(const juce::MouseEvent& e)
                     }
                 }
 
+                if (trk->isLocked()) return;
                 // If empty area on an Instrument track, create a new 4-bar MIDI clip
-                int bpb = std::max(1, midiModel.getTimeSigNumerator());
-                int bar = std::max(0, (int)(clickBeat / bpb));
-                double startB = (double)(bar * bpb);
-                double lenB = (double)(bpb * 4);
+                const auto bar = trackModel.getBarAtBeat(clickBeat);
+                const double startB = bar.startBeat;
+                const double lenB = trackModel.barToStartBeat(bar.barIndex + 4) - startB;
 
                 if (trackModel.canPlaceEvent(trk->getId(), startB, lenB))
                 {
@@ -6260,13 +6154,12 @@ void TrackArrangerComponent::mouseDoubleClick(const juce::MouseEvent& e)
             }
             else if (trk->getType() == TrackType::Marker)
             {
-                for (const auto& m : trk->getMarkers())
+                const ArrangerHitTest::MarkerLayout layout(trk->getMarkers());
+                const int trackY = rulerHeight - scrollTrackY + trkIdx * trackHeight;
+                if (const auto* marker = layout.hit(clickBeat, (float)(e.y - trackY), trackHeight))
                 {
-                    if (clickBeat >= m.startBeat && clickBeat <= (m.startBeat + m.lengthBeats))
-                    {
-                        showEditMarkerDialog(trk->getId(), m.id);
-                        return;
-                    }
+                    showEditMarkerDialog(trk->getId(), marker->id);
+                    return;
                 }
             }
             else if (trk->getType() == TrackType::TimeSignature)
@@ -6319,7 +6212,7 @@ void TrackArrangerComponent::mouseDoubleClick(const juce::MouseEvent& e)
 void TrackArrangerComponent::startTrackRename(int trackId, juce::Rectangle<int> bounds)
 {
     auto* trk = trackModel.getTrackById(trackId);
-    if (!trk) return;
+    if (!trk || trk->isLocked()) return;
 
     renamingTrackId = trackId;
     inlineRenameEditor = std::make_unique<juce::TextEditor>();
@@ -6341,13 +6234,15 @@ void TrackArrangerComponent::startTrackRename(int trackId, juce::Rectangle<int> 
 void TrackArrangerComponent::finishTrackRename(bool apply)
 {
     if (!inlineRenameEditor) return;
+    auto editor = std::move(inlineRenameEditor);
+    editor->onFocusLost = nullptr;
 
     if (apply && renamingTrackId > 0)
     {
-        juce::String newName = inlineRenameEditor->getText().trim();
+        juce::String newName = editor->getText().trim();
         if (newName.isNotEmpty())
         {
-            if (auto* trk = trackModel.getTrackById(renamingTrackId))
+            if (auto* trk = trackModel.getTrackById(renamingTrackId); trk && !trk->isLocked())
             {
                 auto oldName = trk->getName();
                 if (oldName != newName)
@@ -6360,8 +6255,7 @@ void TrackArrangerComponent::finishTrackRename(bool apply)
         }
     }
 
-    removeChildComponent(inlineRenameEditor.get());
-    inlineRenameEditor.reset();
+    removeChildComponent(editor.get());
     renamingTrackId = -1;
     repaint();
 }
@@ -6372,28 +6266,23 @@ void TrackArrangerComponent::finishTrackRename(bool apply)
 void TrackArrangerComponent::showEditChordDialog(int trackId, int64_t chordId)
 {
     auto* trk = trackModel.getTrackById(trackId);
-    if (!trk) return;
+    if (!trk || trk->isLocked()) return;
     juce::Component::SafePointer<TrackArrangerComponent> safeThis(this);
 
     for (const auto& c : trk->getChords())
     {
         if (c.id == chordId)
         {
-            ChordEditorDialog::showModal(c, [this, safeThis, trackId, chordId](const juce::String& newName, const juce::String& newRoman) {
-                if (safeThis.getComponent() == nullptr) return;
-                if (auto* t = trackModel.getTrackById(trackId))
+            ChordEditorDialog::showModal(c, midiModel.getEffectiveLayoutAtBeat(c.startBeat, &trackModel),
+                [this, safeThis, opened = trackModel.getProjectGeneration(), trackId, chordId](const juce::String& newName, const juce::String& newRoman) {
+                if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
+                if (auto* t = trackModel.getTrackById(trackId); t && !t->isLocked())
                 {
                     auto oldChords = t->getChords();
                     auto newChords = oldChords;
-                    for (auto& item : newChords)
-                    {
-                        if (item.id == chordId)
-                        {
-                            item.chordName = newName;
-                            item.romanNumeral = newRoman;
-                            break;
-                        }
-                    }
+                    const auto target = std::find_if(newChords.begin(), newChords.end(),
+                        [chordId](const auto& item) { return item.id == chordId; });
+                    if (target == newChords.end() || !target->setSymbol(newName, newRoman)) return;
                     UndoActionHelper::performAtomic(&undoManager, new ModifyChordsUndoAction(trackModel, trackId, oldChords, newChords, "Edit Chord Block"), "Edit Chord Block");
                 }
             });
@@ -6405,7 +6294,7 @@ void TrackArrangerComponent::showEditChordDialog(int trackId, int64_t chordId)
 void TrackArrangerComponent::showEditModeDialog(int trackId, int64_t modeId)
 {
     auto* trk = trackModel.getTrackById(trackId);
-    if (!trk) return;
+    if (!trk || trk->isLocked()) return;
     juce::Component::SafePointer<TrackArrangerComponent> safeThis(this);
 
     for (const auto& md : trk->getModes())
@@ -6416,9 +6305,9 @@ void TrackArrangerComponent::showEditModeDialog(int trackId, int64_t modeId)
             auto oldModes = trk->getModes();
 
             ModeEditorDialog::showModal(md,
-                [this, safeThis, trackId, modeId](const juce::String& name, const juce::String& tonic, int tonicPc, const juce::String& scaleName, juce::Colour color) {
-                    if (safeThis.getComponent() == nullptr) return;
-                    if (auto* t = trackModel.getTrackById(trackId))
+                [this, safeThis, opened = trackModel.getProjectGeneration(), trackId, modeId](const juce::String& name, const juce::String& tonic, int tonicPc, const juce::String& scaleName, juce::Colour color) {
+                    if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
+                    if (auto* t = trackModel.getTrackById(trackId); t && !t->isLocked())
                     {
                         for (auto& item : t->getModes())
                         {
@@ -6436,9 +6325,9 @@ void TrackArrangerComponent::showEditModeDialog(int trackId, int64_t modeId)
                         repaint();
                     }
                 },
-                [this, safeThis, trackId, modeId, initialMode]() {
-                    if (safeThis.getComponent() == nullptr) return;
-                    if (auto* t = trackModel.getTrackById(trackId))
+                [this, safeThis, opened = trackModel.getProjectGeneration(), trackId, modeId, initialMode]() {
+                    if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
+                    if (auto* t = trackModel.getTrackById(trackId); t && !t->isLocked())
                     {
                         for (auto& item : t->getModes())
                         {
@@ -6456,9 +6345,9 @@ void TrackArrangerComponent::showEditModeDialog(int trackId, int64_t modeId)
                         repaint();
                     }
                 },
-                [this, safeThis, trackId, oldModes]() {
-                    if (safeThis.getComponent() == nullptr) return;
-                    if (auto* t = trackModel.getTrackById(trackId))
+                [this, safeThis, opened = trackModel.getProjectGeneration(), trackId, oldModes]() {
+                    if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
+                    if (auto* t = trackModel.getTrackById(trackId); t && !t->isLocked())
                     {
                         auto newModes = t->getModes();
                         UndoActionHelper::performAtomic(&undoManager, new ModifyModesUndoAction(trackModel, trackId, oldModes, newModes, "Edit Mode Section"), "Edit Mode Section");
@@ -6473,16 +6362,16 @@ void TrackArrangerComponent::showEditModeDialog(int trackId, int64_t modeId)
 void TrackArrangerComponent::showEditMarkerDialog(int trackId, const juce::String& markerId)
 {
     auto* trk = trackModel.getTrackById(trackId);
-    if (!trk) return;
+    if (!trk || trk->isLocked()) return;
     juce::Component::SafePointer<TrackArrangerComponent> safeThis(this);
 
     for (const auto& m : trk->getMarkers())
     {
         if (m.id == markerId)
         {
-            MarkerEditorDialog::showModal(m, [this, safeThis, trackId, markerId](const juce::String& name, juce::Colour color) {
-                if (safeThis.getComponent() == nullptr) return;
-                if (auto* t = trackModel.getTrackById(trackId))
+            MarkerEditorDialog::showModal(m, [this, safeThis, opened = trackModel.getProjectGeneration(), trackId, markerId](const juce::String& name, juce::Colour color) {
+                if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
+                if (auto* t = trackModel.getTrackById(trackId); t && !t->isLocked())
                 {
                     auto oldMarkers = t->getMarkers();
                     auto newMarkers = oldMarkers;
@@ -6506,16 +6395,16 @@ void TrackArrangerComponent::showEditMarkerDialog(int trackId, const juce::Strin
 void TrackArrangerComponent::showEditTimeSigDialog(int trackId, int64_t sigId)
 {
     auto* trk = trackModel.getTrackById(trackId);
-    if (!trk) return;
+    if (!trk || trk->isLocked()) return;
     juce::Component::SafePointer<TrackArrangerComponent> safeThis(this);
 
     for (const auto& ts : trk->getTimeSignatures())
     {
         if (ts.id == sigId)
         {
-            TimeSigEditorDialog::showModal(ts, [this, safeThis, trackId, sigId](int num, int den) {
-                if (safeThis.getComponent() == nullptr) return;
-                if (auto* t = trackModel.getTrackById(trackId))
+            TimeSigEditorDialog::showModal(ts, [this, safeThis, opened = trackModel.getProjectGeneration(), trackId, sigId](int num, int den) {
+                if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
+                if (auto* t = trackModel.getTrackById(trackId); t && !t->isLocked())
                 {
                     auto oldSigs = t->getTimeSignatures();
                     auto newSigs = oldSigs;
@@ -6539,16 +6428,16 @@ void TrackArrangerComponent::showEditTimeSigDialog(int trackId, int64_t sigId)
 void TrackArrangerComponent::showEditTempoDialog(int trackId, int64_t tempoId)
 {
     auto* trk = trackModel.getTrackById(trackId);
-    if (!trk) return;
+    if (!trk || trk->isLocked()) return;
     juce::Component::SafePointer<TrackArrangerComponent> safeThis(this);
 
     for (const auto& ev : trk->getTempoEvents())
     {
         if (ev.id == tempoId)
         {
-            TempoEditorDialog::showModal(ev, [this, safeThis, trackId, tempoId](double newBpm, TempoTransitionType newTrans) {
-                if (safeThis.getComponent() == nullptr) return;
-                if (auto* t = trackModel.getTrackById(trackId))
+            TempoEditorDialog::showModal(ev, [this, safeThis, opened = trackModel.getProjectGeneration(), trackId, tempoId](double newBpm, TempoTransitionType newTrans) {
+                if (safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != opened) return;
+                if (auto* t = trackModel.getTrackById(trackId); t && !t->isLocked())
                 {
                     auto oldEvents = t->getTempoEvents();
                     auto newEvents = oldEvents;

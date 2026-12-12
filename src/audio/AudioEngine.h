@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AudioClipReader.h"
 #include "BuiltinSynth.h"
 #include "VstHostManager.h"
 #include "../core/MidiModel.h"
@@ -117,6 +118,7 @@ private:
     VstHostManager vstManager;
 
     juce::AudioBuffer<float> tempProcessBuffer;
+    juce::MidiBuffer fallbackMidi;
 
     std::atomic<bool> playing { false };
     std::atomic<double> playheadBeat { 0.0 };
@@ -142,8 +144,10 @@ private:
     };
     std::atomic<std::shared_ptr<const std::vector<MeterRegion>>> meterRegions;
     void rebuildMeterRegions();
+    double getAudioCueSeconds(const AudioClip&, const TrackModel&) const;
+    void updateAudioCuePoints(const TrackModel&);
     void mixMetronome(float* const* outputs, int channels, int samples,
-                      double startBeat, double bpm, int outputOffset = 0);
+                      double startBeat, const TempoSegment& tempo, int outputOffset);
     std::atomic<float> outputVolume { 1.0f };
     std::atomic<float> outputPan { 0.0f };
 
@@ -155,15 +159,18 @@ private:
     {
         int pitch;
         double endBeat;
+        int channel;
     };
-    struct TrackRuntime
+    struct TrackMix
+    {
+        std::atomic<float> volume { 1.0f }, pan { 0.0f };
+        std::atomic<bool> playable { true };
+    };
+    struct TrackRuntime : TrackMix
     {
         BuiltinSynth synth;
         juce::MidiBuffer midi;
         std::vector<ActiveNote> activeNotes;
-        float volume = 1.0f;
-        float pan = 0.0f;
-        bool playable = true;
         bool useVst = false;
         juce::String failedPluginIdentifier;
         juce::String pluginError;
@@ -171,24 +178,28 @@ private:
     std::map<int, std::unique_ptr<TrackRuntime>> trackRuntimes;
     int defaultConfigurationTrackId = -1;
     void saveDefaultInstrumentConfiguration();
+    void captureTrackInstrument(Track&);
     struct AudioClipRuntime
     {
         AudioClip clip;
-        std::unique_ptr<juce::AudioFormatReaderSource> source;
+        std::unique_ptr<AudioClipReader> source;
         juce::AudioTransportSource transport;
         bool prepared = false;
+        double nextBeat = -1.0;
+        double nextSourceSeconds = 0.0;
         ~AudioClipRuntime() { transport.setSource(nullptr); }
     };
-    struct AudioTrackRuntime
+    struct AudioTrackRuntime : TrackMix
     {
         std::vector<std::unique_ptr<AudioClipRuntime>> clips;
-        float volume = 1.0f;
-        float pan = 0.0f;
-        bool playable = true;
     };
     std::map<int, std::unique_ptr<AudioTrackRuntime>> audioTrackRuntimes;
     juce::AudioFormatManager audioFormatManager;
     juce::TimeSliceThread audioReadAheadThread { "Audio clip read ahead" };
+    // Control-side lookups use the index lock, rendering uses the runtime
+    // lock. Changing map membership requires both, always in this order.
+    // Fader and mute updates publish scalars without excluding a callback.
+    juce::CriticalSection runtimeIndexLock;
     juce::CriticalSection trackRuntimeLock;
     std::vector<ActiveNote> activeNotes;
     std::map<int, int> activePreviewPitches;
@@ -200,11 +211,13 @@ private:
 
     juce::ListenerList<PlayheadListener> playheadListeners;
 
-    void processSequencerBlock(int numSamples, juce::MidiBuffer& outMidi);
+    friend int runProjectSelfTests();
+    void processSequencerBlock(int numSamples, juce::MidiBuffer& outMidi,
+                               float* const* outputs, int channels, juce::AudioBuffer<float>& scratch);
     void stopAllActiveNotes();
     void mixAudioTracks(float* const* outputChannelData, int numOutputChannels,
                         int numSamples, double blockStartBeat, juce::AudioBuffer<float>& tempBuffer,
-                        int outputOffset = 0);
+                        int outputOffset, double blockEndBeat, const TempoSegment& tempo);
     void applyVelocityPreviewGain(juce::AudioBuffer<float>& buffer, int trackId);
     TrackRuntime* findTrackRuntime(int trackId);
 

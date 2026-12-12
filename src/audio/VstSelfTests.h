@@ -102,6 +102,83 @@ inline int runVstSelfTests(const juce::String& commandLine)
             && !restarted.loadPlugin(1, description));
     }
 
+    {
+        // A deterministic plug-in can exercise empty/late state callbacks
+        // and the exact event order without requiring an installed instrument.
+        struct Instrument final : juce::AudioPluginInstance
+        {
+            const juce::String getName() const override { return "State test"; }
+            void fillInPluginDescription(juce::PluginDescription& d) const override { d.name = getName(); }
+            void prepareToPlay(double, int) override {}
+            void releaseResources() override {}
+            void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer& midi) override
+            {
+                for (auto e : midi)
+                {
+                    const auto message = e.getMessage();
+                    if (message.isAllNotesOff() || message.isAllSoundOff()) playing = false;
+                    if (message.isNoteOn()) playing = true;
+                    ++events;
+                }
+            }
+            double getTailLengthSeconds() const override { return 0; }
+            bool acceptsMidi() const override { return true; }
+            bool producesMidi() const override { return false; }
+            juce::AudioProcessorEditor* createEditor() override { return nullptr; }
+            bool hasEditor() const override { return false; }
+            int getNumPrograms() override { return 1; }
+            int getCurrentProgram() override { return 0; }
+            void setCurrentProgram(int) override {}
+            const juce::String getProgramName(int) override { return {}; }
+            void changeProgramName(int, const juce::String&) override {}
+            void getStateInformation(juce::MemoryBlock& out) override { out = sound; }
+            void setStateInformation(const void* data, int size) override { sound.replaceAll(data, (size_t)size); }
+            juce::MemoryBlock sound;
+            bool playing = false;
+            int events = 0;
+        };
+        MidiModel m;
+        TrackModel t;
+        AudioEngine engine(m, false, directory.getChildFile("state-test"));
+        engine.setTrackModel(&t);
+        auto& host = engine.getVstHostManager();
+        const int id = t.getActiveTrackId();
+        auto* lane = t.getActiveInstrumentTrack();
+        lane->setLocked(true);
+        check("a locked track refuses assignment before loading any instrument",
+              !engine.assignTrackInstrument(id, description) && !engine.configureDefaultInstrument(id, description)
+              && host.getLastLoadError().isEmpty() && lane->getAssignedVstName().isEmpty());
+        lane->setLocked(false);
+        auto& slot = host.plugins[id];
+        slot = std::make_unique<VstHostManager::PluginSlot>();
+        slot->instance = std::make_unique<Instrument>();
+        auto& instrument = static_cast<Instrument&>(*slot->instance);
+        slot->identifier = "test";
+        lane->setAssignedVstIdentifier(slot->identifier);
+        lane->setAssignedVstName(instrument.getName());
+        lane->setAssignedVstState(state);
+        engine.capturePluginStatesToTracks();
+        check("empty plugin state cannot erase a previously saved patch", lane->getAssignedVstState() == state);
+        instrument.sound = juce::MemoryBlock("voice", 5);
+        engine.capturePluginStatesToTracks();
+        check("a fresh matching patch is captured", lane->getAssignedVstState() == instrument.sound);
+        lane->setAssignedVstIdentifier("other");
+        lane->setAssignedVstState(state);
+        engine.capturePluginStatesToTracks();
+        check("callbacks from an earlier assignment cannot overwrite a replacement patch",
+              lane->getAssignedVstState() == state);
+        juce::AudioBuffer<float> audio(2, 128);
+        juce::MidiBuffer notes;
+        notes.addEvent(juce::MidiMessage::noteOn(2, 60, 0.75f), 0);
+        host.allNotesOff();
+        host.processBlock(id, audio, notes);
+        check("seek reset precedes the note at sample zero", instrument.events == 16 * 3 + 1 && instrument.playing);
+        notes.clear();
+        host.processBlock(id, audio, notes);
+        check("reset and new gate are not replayed on subsequent blocks",
+              instrument.events == 16 * 3 + 1 && instrument.playing);
+    }
+
     MidiModel midi;
     TrackModel tracks;
     auto* track = tracks.addTrack("Saved sound", TrackType::Instrument);

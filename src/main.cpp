@@ -5,6 +5,7 @@
 #include "ui/MainComponent.h"
 #include "ui/CubaseTheme.h"
 #include "core/AppStateManager.h"
+#include "core/AppPathsSelfTests.h"
 #include "core/UndoSelfTests.h"
 #include "core/ProjectSelfTests.h"
 #include "core/SecondaryDominantSelfTests.h"
@@ -93,10 +94,6 @@ public:
         if (mainComp && mainComp->handleWindowCloseRequest())
             return;
 
-        // Save window geometry before quitting
-        saveWindowState();
-        if (mainComp)
-            mainComp->collectAndSaveUIState();
         juce::JUCEApplication::getInstance()->systemRequestedQuit();
     }
 
@@ -131,7 +128,7 @@ public:
     HarmonizerStudioApp() = default;
 
     const juce::String getApplicationName() override       { return "Harmonizer Studio"; }
-    const juce::String getApplicationVersion() override    { return "0.1.0"; }
+    const juce::String getApplicationVersion() override    { return JUCE_APPLICATION_VERSION_STRING; }
     bool moreThanOneInstanceAllowed() override
     {
         // The self-test and plugin-scan helper modes exit without creating a
@@ -142,6 +139,9 @@ public:
 
     void initialise(const juce::String& commandLine) override
     {
+#if JUCE_WINDOWS
+        applicationMutex = CreateMutexW(nullptr, FALSE, L"Local\\HarmonizerStudio.Application.23D07A9A");
+#endif
         if (commandLine.contains("--scan-plugin="))
         {
             // Usage: --scan-plugin=<plugin file> --result=<xml output file>.
@@ -161,12 +161,16 @@ public:
         if (isSelfTestCommandLine(commandLine))
         {
 #if JUCE_WINDOWS
-            AttachConsole(ATTACH_PARENT_PROCESS);
-            FILE* fDummy = nullptr;
-            freopen_s(&fDummy, "CONOUT$", "w", stdout);
-            freopen_s(&fDummy, "CONOUT$", "w", stderr);
+            const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+            if ((output == nullptr || output == INVALID_HANDLE_VALUE) && AttachConsole(ATTACH_PARENT_PROCESS))
+            {
+                FILE* fDummy = nullptr;
+                freopen_s(&fDummy, "CONOUT$", "w", stdout);
+                freopen_s(&fDummy, "CONOUT$", "w", stderr);
+            }
 #endif
-            int code = commandLine.contains("--run-vst-tests") ? runVstSelfTests(commandLine)
+            int code = commandLine.contains("--run-storage-tests") ? runStorageSelfTests(commandLine)
+                : commandLine.contains("--run-vst-tests") ? runVstSelfTests(commandLine)
                 : commandLine.contains("--run-chord-theory-tests") ? runChordTheorySelfTests()
                 : commandLine.contains("--run-channel-strip-tests") ? runChannelStripMathSelfTests()
                 : commandLine.contains("--run-theme-preset-tests") ? runThemePresetSelfTests()
@@ -182,11 +186,23 @@ public:
             return;
         }
 
+        if (const auto storage = AppPaths::prepareDataDirectory(AppPaths::dataDirectory()); storage.failed())
+        {
+            juce::AlertWindow::showMessageBox(juce::AlertWindow::WarningIcon, getApplicationName(),
+                storage.getErrorMessage() + (AppPaths::isPortable()
+                    ? "\n\nMove the portable application folder to a writable location and try again."
+                    : "\n\nCheck your profile folder permissions and try again."));
+            setApplicationReturnValue(3);
+            quit();
+            return;
+        }
+
         // Load persisted state before creating any UI
         AppStateManager::getInstance().load();
 
-        theme.updateLookAndFeelColours();
-        juce::LookAndFeel::setDefaultLookAndFeel(&theme);
+        theme = std::make_unique<CubaseTheme>();
+        theme->updateLookAndFeelColours();
+        juce::LookAndFeel::setDefaultLookAndFeel(theme.get());
         mainWindow = std::make_unique<MainWindow>(getApplicationName() + " - Cubase Edition");
     }
 
@@ -200,10 +216,18 @@ public:
         }
         mainWindow.reset();
         juce::LookAndFeel::setDefaultLookAndFeel(nullptr);
+        theme.reset();
+#if JUCE_WINDOWS
+        if (applicationMutex != nullptr) CloseHandle(applicationMutex);
+        applicationMutex = nullptr;
+#endif
     }
 
     void systemRequestedQuit() override
     {
+        if (mainWindow != nullptr)
+            if (auto* mc = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
+                if (!mc->confirmProjectReplacement()) return;
         quit();
     }
 
@@ -219,7 +243,8 @@ public:
 private:
     static bool isSelfTestCommandLine(const juce::String& commandLine)
     {
-        return commandLine.contains("--run-vst-tests")
+        return commandLine.contains("--run-storage-tests")
+            || commandLine.contains("--run-vst-tests")
             || commandLine.contains("--run-undo-tests")
             || commandLine.contains("--run-channel-strip-tests")
             || commandLine.contains("--run-chord-theory-tests")
@@ -232,8 +257,11 @@ private:
             || commandLine.contains("--run-mode-colour-tests");
     }
 
-    CubaseTheme theme;
+    std::unique_ptr<CubaseTheme> theme;
     std::unique_ptr<MainWindow> mainWindow;
+#if JUCE_WINDOWS
+    HANDLE applicationMutex = nullptr;
+#endif
 };
 
 } // namespace Harmonizer

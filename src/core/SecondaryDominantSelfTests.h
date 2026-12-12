@@ -78,12 +78,43 @@ inline int runSecondaryDominantSelfTests()
           && automatic.blockChord && automatic.modifiedNotes.empty()
           && automatic.addedNotes.size() == 4
           && pitchClasses(model, automatic) == std::set<int>({ 2, 5, 7, 11 }));
+    {
+        auto source = clip->notes;
+        bool preserved = true;
+        for (int channel : { 2, 10 })
+        {
+            for (auto& note : source) note.midiChannel = channel;
+            model.setAllNotes(source);
+            const auto result = SecondaryDominant::prepare(model, tracks, {});
+            const auto added = SecondaryDominant::createGeneratedNotes(model, result);
+            preserved &= result.succeeded() && added.size() == 4
+                && std::all_of(added.begin(), added.end(), [channel](auto& n) { return n.midiChannel == channel; });
+        }
+        check("generated dominant follows the selected chord's common MIDI channel", preserved);
+        model.setAllNotes(clip->notes);
+    }
     SecondaryDominantOptions nextHarmony;
     nextHarmony.targetSource = SecondaryDominantTargetSource::NextHarmony;
     const auto legacyTarget = SecondaryDominant::prepare(model, tracks, nextHarmony);
     check("optional next-harmony mode keeps the former target lookup",
           legacyTarget.succeeded() && legacyTarget.targetRoots == std::vector<int>{ 9 }
           && pitchClasses(model, legacyTarget) == std::set<int>({ 2, 4, 8, 11 }));
+    {
+        TrackModel context;
+        MidiModel continuation;
+        continuation.setAllNotes({ makeNote(9001, 65, 2.0, false), makeNote(9002, 69, 2.0, false),
+                                    makeNote(9003, 72, 2.0, false) });
+        check("the next MIDI chord takes precedence over factory examples",
+              SecondaryDominant::inferTargetRoot(0, continuation, context) == 5);
+        auto& events = context.getChordTrack()->getChords();
+        events[2] = { 100, 8.0, 4.0, 3, "Eb", "bIII" };
+        check("earlier factory examples cannot hide an explicit later target",
+              SecondaryDominant::inferTargetRoot(0, continuation, context) == 3);
+        events.erase(events.begin() + 2);
+        continuation.clearAllNotes(false);
+        check("leftover sample chords from a partial edit are never used as a target",
+              !SecondaryDominant::inferTargetRoot(0, continuation, context));
+    }
     check("new note fits the clip and keeps timing and velocity", automatic.succeeded()
           && automatic.addedNotes.front().startBeat == 0.0
           && automatic.addedNotes.front().lengthBeats == 1.0

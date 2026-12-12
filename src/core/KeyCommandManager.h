@@ -29,6 +29,12 @@ enum CommandID
     Cmd_OctaveUp = 108,
     Cmd_OctaveDown = 109,
     Cmd_DeleteTrack = 110,
+    Cmd_TransposeUp = 111,
+    Cmd_TransposeDown = 112,
+    Cmd_ScaleTransposeUp = 113,
+    Cmd_ScaleTransposeDown = 114,
+    Cmd_Quantize = 115,
+    Cmd_Legato = 116,
 
     Cmd_ToolSelect = 201,
     Cmd_ToolSplit = 202,
@@ -50,7 +56,9 @@ enum CommandID
 
     Cmd_SecondaryDominant = 501,
     Cmd_ReharmonizeOptions = 502,
-    Cmd_ApplyReharmonization = 503
+    Cmd_ApplyReharmonization = 503,
+    Cmd_ChordInvertUp = 504,
+    Cmd_ChordInvertDown = 505
 };
 
 struct KeyCommand

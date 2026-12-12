@@ -2,12 +2,14 @@
 #include "CubaseTheme.h"
 #include "EventEditors.h"
 #include "../core/ModeAnalyzer.h"
+#include "../core/TrackAnalysis.h"
 #include "../core/Reharmonizer.h"
 #include "../core/ChordClassifier.h"
 #include "../core/UndoActions.h"
 #include "../core/AppStateManager.h"
 #include "../core/QuickChordCatalog.h"
 #include "../core/ModalFunctionEngine.h"
+#include <juce_gui_extra/juce_gui_extra.h>
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -44,6 +46,15 @@ constexpr int quickChordButtonRowGap = 2;
 constexpr int quickChordCategoryGap = 5;
 constexpr int quickChordPackedGap = 6;
 
+void configureInspectorText(juce::TextEditor& editor)
+{
+    editor.setMultiLine(true, true);
+    editor.setFont(CubaseTheme::getFont(13.0f));
+    editor.setLineSpacing(1.32f);
+    editor.setBorder({ 3, 4, 3, 4 });
+    editor.setIndents(4, 3);
+}
+
 int quickChordSingletonsPerRow(int groupWidth)
 {
     constexpr int minPackedColumnWidth = 84;
@@ -59,6 +70,35 @@ int quickChordRowCount(int chordCount, int columns)
 }
 }
 
+InspectorComponent::HintLabel::HintLabel()
+{
+    setFont(CubaseTheme::getFont(12.5f));
+}
+
+// Use the same wrapping for measurement and painting. A fixed-height Label
+// would squeeze the entire hint onto one line as the dock gets narrower.
+juce::TextLayout InspectorComponent::HintLabel::layoutForWidth(int width) const
+{
+    juce::AttributedString text;
+    text.append(getText(), getFont(), findColour(juce::Label::textColourId));
+    text.setJustification(juce::Justification::centredLeft);
+    text.setWordWrap(juce::AttributedString::byChar);
+    text.setLineSpacing(4.0f);
+    juce::TextLayout layout;
+    layout.createLayout(text, (float)std::max(1, width - 8));
+    return layout;
+}
+
+int InspectorComponent::HintLabel::heightForWidth(int width) const
+{
+    return std::max(22, (int)std::ceil(layoutForWidth(width).getHeight()) + 8);
+}
+
+void InspectorComponent::HintLabel::paint(juce::Graphics& g)
+{
+    layoutForWidth(getWidth()).draw(g, getLocalBounds().reduced(4, 0).toFloat());
+}
+
 void SourceModeDisclosureButton::paintButton(juce::Graphics& g, bool hovered, bool down)
 {
     const auto bounds = getLocalBounds().toFloat().reduced(0.5f);
@@ -68,28 +108,30 @@ void SourceModeDisclosureButton::paintButton(juce::Graphics& g, bool hovered, bo
     g.setColour(expanded ? accent.withAlpha(0.75f) : CubaseTheme::borderSubtle());
     g.drawRoundedRectangle(bounds, 6.0f, 1.0f);
 
-    const int badgeWidth = juce::jlimit(44, 72, (int)status.length() * 7 + 14);
-    const int badgeX = getWidth() - badgeWidth - 27;
-    auto badge = juce::Rectangle<float>((float)badgeX, 10.0f,
-                                         (float)badgeWidth, 22.0f);
+    const auto badgeFont = CubaseTheme::getFont(11.5f, true);
+    const int badgeWidth = std::max(42, juce::GlyphArrangement::getStringWidthInt(badgeFont, status) + 14);
+    const bool narrow = getWidth() < 160;
+    const int badgeX = getWidth() - badgeWidth - (narrow ? 8 : 27);
+    auto badge = juce::Rectangle<float>((float)badgeX, 4.0f,
+                                         (float)badgeWidth, 19.0f);
     g.setColour(accent.withAlpha(0.13f));
     g.fillRoundedRectangle(badge, 4.0f);
     g.setColour(accent);
-    g.setFont(CubaseTheme::getFont(10.0f, true));
+    g.setFont(badgeFont);
     g.drawFittedText(status, badge.toNearestInt(), juce::Justification::centred, 1);
 
     const int textWidth = juce::jmax(0, badgeX - 20);
     g.setColour(CubaseTheme::textPrimary());
-    g.setFont(CubaseTheme::getFont(11.0f, true));
-    g.drawFittedText(getButtonText(), 10, 6, textWidth, 18,
+    g.setFont(CubaseTheme::getFont(12.0f, true));
+    g.drawFittedText(getButtonText(), 10, 4, textWidth, 19,
                      juce::Justification::centredLeft, 1);
     g.setColour(CubaseTheme::textSecondary());
-    g.setFont(CubaseTheme::getFont(10.5f));
-    g.drawFittedText(summary, 10, 25, textWidth, 17,
-                     juce::Justification::centredLeft, 1);
+    g.setFont(CubaseTheme::getFont(12.0f));
+    g.drawText(summary, 10, 24, std::max(0, getWidth() - 37), 18,
+               juce::Justification::centredLeft, true);
 
     const float cx = (float)getWidth() - 14.0f;
-    const float cy = (float)getHeight() * 0.5f;
+    const float cy = narrow ? 33.0f : (float)getHeight() * 0.5f;
     juce::Path chevron;
     chevron.startNewSubPath(cx - 4.0f, cy + (expanded ? 2.0f : -2.0f));
     chevron.lineTo(cx, cy + (expanded ? -2.0f : 2.0f));
@@ -127,8 +169,9 @@ void ReharmonizationModeButton::paintButton(juce::Graphics& g, bool hovered, boo
     g.setColour(availability == Availability::Unavailable && !getToggleState()
         ? CubaseTheme::textSecondary() : CubaseTheme::textPrimary());
     g.setFont(CubaseTheme::getFont(10.5f, getToggleState()));
-    g.drawFittedText(getButtonText(), 14, 2, juce::jmax(0, getWidth() - 20),
-                     juce::jmax(0, getHeight() - 4), juce::Justification::centred, 1);
+    const int left = availability == Availability::Unknown ? 5 : 13;
+    g.drawFittedText(getButtonText(), left, 2, juce::jmax(0, getWidth() - left - 5),
+                     juce::jmax(0, getHeight() - 4), juce::Justification::centred, 2, 0.9f);
 }
 
 void ReharmonizationModeButton::mouseEnter(const juce::MouseEvent& event)
@@ -208,6 +251,97 @@ void InspectorComponent::MarkerListModel::selectedRowsChanged(int lastRowSelecte
         onSelect(lastRowSelected);
 }
 
+// TextEditor shapes the entire document on every change. Keep its word wrap
+// for short hints and use JUCE's selectable, line-based view for long results.
+struct InspectorComponent::LongPreview
+{
+    struct Lines final : juce::CodeEditorComponent
+    {
+        using CodeEditorComponent::CodeEditorComponent;
+        const juce::Font textFont { juce::FontOptions(
+            juce::Font::getDefaultMonospacedFontName(), 13.0f, juce::Font::plain) };
+
+        // A fallback CJK font can exceed the fixed column width. A code
+        // editor would wrap these glyphs inside a one-line box and clip them.
+        // Fit each line to its own selection bounds, keeping native scrolling,
+        // text selection, keyboard navigation and clipboard behaviour.
+        void paint(juce::Graphics& g) override
+        {
+            g.fillAll(findColour(backgroundColourId));
+            g.reduceClipRegion(0, 0, getWidth() - getScrollbarThickness(), getHeight() - getScrollbarThickness());
+            auto& doc = getDocument();
+            const int first = getFirstLineOnScreen();
+            const int end = std::min(doc.getNumLines(), first + getNumLinesOnScreen() + 1);
+            auto selected = getHighlightedRegion();
+            g.setFont(textFont);
+            for (int line = first; line < end; ++line)
+            {
+                const juce::CodeDocument::Position start(doc, line, 0);
+                const auto text = doc.getLine(line).trimCharactersAtEnd("\r\n");
+                const auto origin = getCharacterBounds(start);
+                const int length = text.length();
+                const auto range = juce::Range<int>::withStartAndLength(start.getPosition(), length);
+                if (auto intersection = selected.getIntersectionWith(range); !intersection.isEmpty())
+                {
+                    g.setColour(findColour(highlightColourId));
+                    g.fillRectList(getTextBounds(intersection));
+                }
+                g.setColour(findColour(defaultTextColourId));
+                g.drawFittedText(text, origin.withWidth(juce::roundToInt(length * getCharWidth()) + 1),
+                                 juce::Justification::centredLeft, 1, 0.5f);
+            }
+        }
+    };
+    juce::CodeDocument document;
+    Lines view { document, nullptr };
+
+    LongPreview()
+    {
+        view.setReadOnly(true);
+        view.setLineNumbersShown(false);
+        view.setScrollbarThickness(12);
+        // CodeEditor uses the font height as the line pitch. Add leading
+        // while keeping selection and horizontal scrolling in the same columns.
+        auto cellFont = view.textFont;
+        cellFont.setHeightWithoutChangingWidth(17.0f);
+        view.setFont(cellFont);
+        updateColours();
+    }
+
+    void updateColours()
+    {
+        view.setColour(juce::CodeEditorComponent::backgroundColourId, CubaseTheme::inputBackground());
+        view.setColour(juce::CodeEditorComponent::defaultTextColourId, CubaseTheme::textPrimary());
+        view.setColour(juce::CodeEditorComponent::highlightColourId, CubaseTheme::accentBlue().withAlpha(0.5f));
+    }
+};
+
+void InspectorComponent::setBorrowingPreview(const juce::String& text)
+{
+    const bool useLines = text.length() > 4096;
+    if (useLines && !longPreview)
+    {
+        longPreview = std::make_unique<LongPreview>();
+        grpModeBorrowing.addChildComponent(longPreview->view);
+        longPreview->view.setBounds(txtBorrowingPreview.getBounds());
+    }
+    txtBorrowingPreview.setVisible(!useLines);
+    if (longPreview) longPreview->view.setVisible(useLines);
+    if (useLines)
+    {
+        if (longPreview->document.getAllContent() != text)
+        {
+            longPreview->view.loadContent(text);
+            longPreview->view.scrollToColumn(0);
+        }
+    }
+    else if (txtBorrowingPreview.getText() != text)
+    {
+        txtBorrowingPreview.setText(text, false);
+        txtBorrowingPreview.setCaretPosition(0);
+    }
+}
+
 InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEngine& engine,
                                        juce::UndoManager& um)
     : midiModel(model), trackModel(tm), audioEngine(engine), undoManager(um)
@@ -226,6 +360,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     // Enable smooth vertical scrolling
     addAndMakeVisible(viewport);
     viewport.setViewedComponent(&contentComp, false);
+    viewport.onAreaChanged = [this] { refreshVisiblePreviews(); };
     viewport.setScrollBarsShown(true, false);
     viewport.setScrollBarThickness(10);
     dropOverlay = std::make_unique<DockDropOverlay>(*this);
@@ -270,7 +405,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     for (int i = 0; i < 12; ++i)
         keyRootCombo.addItem(noteRoots[i], i + 1);
     keyRootCombo.onChange = [this]() {
-        btnApplyCurrentMode.setEnabled(keyRootCombo.getSelectedId() > 0
+        btnApplyCurrentMode.setEnabled(canWriteModeTrack() && keyRootCombo.getSelectedId() > 0
                                        && scaleTypeCombo.getSelectedId() > 0);
     };
     grpScaleMode.addAndMakeVisible(keyRootCombo);
@@ -279,7 +414,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     for (const auto& s : ScaleDefinitions::getAllScales())
         scaleTypeCombo.addItem(s.name, scaleIdx++);
     scaleTypeCombo.onChange = [this]() {
-        btnApplyCurrentMode.setEnabled(keyRootCombo.getSelectedId() > 0
+        btnApplyCurrentMode.setEnabled(canWriteModeTrack() && keyRootCombo.getSelectedId() > 0
                                        && scaleTypeCombo.getSelectedId() > 0);
     };
     grpScaleMode.addAndMakeVisible(scaleTypeCombo);
@@ -295,8 +430,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     btnAnalyzeMode.onClick = [this]() { runModeRecommendation(); };
     grpScaleMode.addAndMakeVisible(btnAnalyzeMode);
 
-    setupLabel(lblModeAnalysisConfidence, juce::String::fromUTF8(u8"多选音符后显示调式可能性"));
-    lblModeAnalysisConfidence.setFont(juce::FontOptions(11.0f));
+    lblModeAnalysisConfidence.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
     grpScaleMode.addAndMakeVisible(lblModeAnalysisConfidence);
 
     // 2b. Real-time Chord Detection Hero Card Group
@@ -323,7 +457,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     vstPluginCombo.onChange = [this]() {
         int id = vstPluginCombo.getSelectedId();
         auto* track = trackModel.getTrackById(trackModel.getActiveTrackId());
-        if (track == nullptr || track->getType() != TrackType::Instrument)
+        if (track == nullptr || track->getType() != TrackType::Instrument || track->isLocked())
             return;
         const int trackId = track->getId();
         auto& host = audioEngine.getVstHostManager();
@@ -358,6 +492,8 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
 
     btnOpenEditor.onClick = [this]() {
         const auto id = trackModel.getActiveTrackId();
+        const auto* track = trackModel.getTrackById(id);
+        if (!track || track->isLocked()) return;
         auto& host = audioEngine.getVstHostManager();
         if (!host.hasLoadedPlugin(id) && !audioEngine.retryTrackInstrument(id))
             juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
@@ -403,7 +539,6 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
 
     // Audio track channel strip and media import.
     contentComp.addChildComponent(grpAudioTrack);
-    lblAudioStatus.setFont(CubaseTheme::getFont(11.0f));
     lblAudioStatus.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     grpAudioTrack.addAndMakeVisible(lblAudioStatus);
     btnImportAudio.onClick = [this]() {
@@ -543,10 +678,9 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
             if (onReharmonizationRequested) onReharmonizationRequested();
         };
     }
-    txtReharmonizationPreview.setMultiLine(true);
+    configureInspectorText(txtReharmonizationPreview);
     txtReharmonizationPreview.setReadOnly(true);
     txtReharmonizationPreview.setScrollbarsShown(true);
-    txtReharmonizationPreview.setFont(CubaseTheme::getFont(11.5f));
     txtReharmonizationPreview.setColour(juce::TextEditor::backgroundColourId, CubaseTheme::inputBackground());
     txtReharmonizationPreview.setColour(juce::TextEditor::textColourId, CubaseTheme::textPrimary());
     txtReharmonizationPreview.setColour(juce::TextEditor::outlineColourId, CubaseTheme::borderSubtle());
@@ -561,7 +695,8 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
                           &btnShapeSus2, &btnShapeSus4,
                           &btnShapeDominant7, &btnShapeMajor7,
                           &btnShapeMinor7, &btnShapeHalfDiminished7,
-                          &btnVoicingExpand, &btnVoicingContract, &btnVoicingDrop2 })
+                          &btnVoicingExpand, &btnVoicingContract, &btnVoicingDrop2,
+                          &btnVoicingInvertUp, &btnVoicingInvertDown })
         grpChordShape.addAndMakeVisible(*button);
     btnShapeMajor.onClick = [this] { if (onChordQualityRequested) onChordQualityRequested(ChordShapeQuality::Major); };
     btnShapeMinor.onClick = [this] { if (onChordQualityRequested) onChordQualityRequested(ChordShapeQuality::Minor); };
@@ -576,6 +711,8 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     btnVoicingExpand.onClick = [this] { if (onChordVoicingRequested) onChordVoicingRequested(ChordShapeVoicing::Expand); };
     btnVoicingContract.onClick = [this] { if (onChordVoicingRequested) onChordVoicingRequested(ChordShapeVoicing::Contract); };
     btnVoicingDrop2.onClick = [this] { if (onChordVoicingRequested) onChordVoicingRequested(ChordShapeVoicing::Drop2); };
+    btnVoicingInvertUp.onClick = [this] { if (onChordVoicingRequested) onChordVoicingRequested(ChordShapeVoicing::InvertUp); };
+    btnVoicingInvertDown.onClick = [this] { if (onChordVoicingRequested) onChordVoicingRequested(ChordShapeVoicing::InvertDown); };
     for (size_t i = 0; i < stackButtons.size(); ++i)
     {
         auto& button = stackButtons[i];
@@ -635,10 +772,9 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     borrowingSourceScaleCombo.setTooltip(juce::String::fromUTF8(u8"手动选择前调式类型，用于解释当前和弦。"));
     borrowingTargetRootCombo.setTooltip(juce::String::fromUTF8(u8"调式趋近时可选任意目标主音；同主音时跟随前调式。"));
     borrowingScaleCombo.setTooltip(juce::String::fromUTF8(u8"选择要借用的目标调式类型。"));
-    txtBorrowingPreview.setMultiLine(true);
+    configureInspectorText(txtBorrowingPreview);
     txtBorrowingPreview.setReadOnly(true);
     txtBorrowingPreview.setScrollbarsShown(true);
-    txtBorrowingPreview.setFont(CubaseTheme::getFont(11.0f));
     grpModeBorrowing.addAndMakeVisible(txtBorrowingPreview);
     grpModeBorrowing.addAndMakeVisible(btnApplyBorrowing);
     btnApplyBorrowing.onClick = [this] { if (onModeBorrowingRequested) onModeBorrowingRequested(); };
@@ -693,16 +829,10 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     };
     grpChordTrack.addAndMakeVisible(btnExtractChordsFromMidi);
 
-    lblChordDisplayMode.setText(tr("Display:"), juce::dontSendNotification);
     lblChordDisplayMode.setFont(CubaseTheme::getFont(11.0f));
     lblChordDisplayMode.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
     grpChordTrack.addAndMakeVisible(lblChordDisplayMode);
 
-    chordDisplayModeCombo.addItem(juce::String::fromUTF8((const char*)u8"和弦名 + 罗马级数"), 1);
-    chordDisplayModeCombo.addItem(juce::String::fromUTF8((const char*)u8"仅和弦名"), 2);
-    chordDisplayModeCombo.addItem(juce::String::fromUTF8((const char*)u8"仅罗马级数"), 3);
-    chordDisplayModeCombo.addItem(juce::String::fromUTF8((const char*)u8"罗马级数 + 和弦性质"), 4);
-    chordDisplayModeCombo.setSelectedId((int)trackModel.getChordDisplayMode() + 1, juce::dontSendNotification);
     chordDisplayModeCombo.onChange = [this]() {
         int id = chordDisplayModeCombo.getSelectedId();
         if (id >= 1 && id <= 4)
@@ -710,8 +840,6 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     };
     grpChordTrack.addAndMakeVisible(chordDisplayModeCombo);
 
-    lblChordTrackInfo.setText(tr("Extracts polyphonic MIDI harmonies to Chord blocks"), juce::dontSendNotification);
-    lblChordTrackInfo.setFont(CubaseTheme::getFont(11.0f));
     lblChordTrackInfo.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     grpChordTrack.addAndMakeVisible(lblChordTrackInfo);
 
@@ -723,7 +851,6 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     };
     grpModeTrack.addAndMakeVisible(btnAnalyzeAndPopulateModes);
 
-    btnModeTrackOverride.setButtonText(juce::String::fromUTF8((const char*)u8"启用调式轨全局覆盖 (Mode Track Override)"));
     btnModeTrackOverride.setToggleState(trackModel.isModeTrackOverrideEnabled(), juce::dontSendNotification);
     btnModeTrackOverride.onClick = [this]() {
         trackModel.setModeTrackOverrideEnabled(btnModeTrackOverride.getToggleState());
@@ -731,15 +858,11 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     };
     grpModeTrack.addAndMakeVisible(btnModeTrackOverride);
 
-    lblModeTrackInfo.setText(tr("Governs tonality, scales, and chromatic modal guidance"), juce::dontSendNotification);
-    lblModeTrackInfo.setFont(CubaseTheme::getFont(11.0f));
     lblModeTrackInfo.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     grpModeTrack.addAndMakeVisible(lblModeTrackInfo);
 
     // 7. Marker Track Inspector
     contentComp.addChildComponent(grpMarkerTrack);
-    lblMarkerTrackInfo.setText(tr("Pure arrangement milestones with overlapping stacking"), juce::dontSendNotification);
-    lblMarkerTrackInfo.setFont(CubaseTheme::getFont(11.0f));
     lblMarkerTrackInfo.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     grpMarkerTrack.addAndMakeVisible(lblMarkerTrackInfo);
 
@@ -747,7 +870,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
         selectedMarkerIndex = row;
         int activeTrkId = trackModel.getActiveTrackId();
         auto* trk = trackModel.getTrackById(activeTrkId);
-        if (trk && trk->getType() == TrackType::Marker)
+        if (trk && !trk->isLocked() && trk->getType() == TrackType::Marker)
         {
             auto& markers = trk->getMarkers();
             for (size_t i = 0; i < markers.size(); ++i)
@@ -771,7 +894,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     txtMarkerName.onTextChange = [this]() {
         int activeTrkId = trackModel.getActiveTrackId();
         auto* trk = trackModel.getTrackById(activeTrkId);
-        if (trk && trk->getType() == TrackType::Marker)
+        if (trk && !trk->isLocked() && trk->getType() == TrackType::Marker)
         {
             auto& markers = trk->getMarkers();
             if (selectedMarkerIndex >= 0 && selectedMarkerIndex < (int)markers.size())
@@ -793,7 +916,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     txtMarkerStart.onReturnKey = [this]() {
         int activeTrkId = trackModel.getActiveTrackId();
         auto* trk = trackModel.getTrackById(activeTrkId);
-        if (trk && trk->getType() == TrackType::Marker)
+        if (trk && !trk->isLocked() && trk->getType() == TrackType::Marker)
         {
             auto& markers = trk->getMarkers();
             if (selectedMarkerIndex >= 0 && selectedMarkerIndex < (int)markers.size())
@@ -816,7 +939,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     txtMarkerLength.onReturnKey = [this]() {
         int activeTrkId = trackModel.getActiveTrackId();
         auto* trk = trackModel.getTrackById(activeTrkId);
-        if (trk && trk->getType() == TrackType::Marker)
+        if (trk && !trk->isLocked() && trk->getType() == TrackType::Marker)
         {
             auto& markers = trk->getMarkers();
             if (selectedMarkerIndex >= 0 && selectedMarkerIndex < (int)markers.size())
@@ -845,7 +968,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     markerColorCombo.onChange = [this]() {
         int activeTrkId = trackModel.getActiveTrackId();
         auto* trk = trackModel.getTrackById(activeTrkId);
-        if (trk && trk->getType() == TrackType::Marker)
+        if (trk && !trk->isLocked() && trk->getType() == TrackType::Marker)
         {
             auto& markers = trk->getMarkers();
             if (selectedMarkerIndex >= 0 && selectedMarkerIndex < (int)markers.size())
@@ -872,7 +995,6 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     };
     grpMarkerTrack.addAndMakeVisible(markerColorCombo);
 
-    btnJumpToMarker.setButtonText(tr("Jump to Marker (跳转播放指针)"));
     btnJumpToMarker.onClick = [this]() {
         int activeTrkId = trackModel.getActiveTrackId();
         auto* trk = trackModel.getTrackById(activeTrkId);
@@ -891,7 +1013,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     btnAddMarkerAtPlayhead.onClick = [this]() {
         int activeTrkId = trackModel.getActiveTrackId();
         auto* trk = trackModel.getTrackById(activeTrkId);
-        if (trk && trk->getType() == TrackType::Marker)
+        if (trk && !trk->isLocked() && trk->getType() == TrackType::Marker)
         {
             MarkerEvent me;
             me.id = juce::Uuid().toString();
@@ -913,7 +1035,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     btnDeleteMarker.onClick = [this]() {
         int activeTrkId = trackModel.getActiveTrackId();
         auto* trk = trackModel.getTrackById(activeTrkId);
-        if (trk && trk->getType() == TrackType::Marker)
+        if (trk && !trk->isLocked() && trk->getType() == TrackType::Marker)
         {
             auto& markers = trk->getMarkers();
             if (selectedMarkerIndex >= 0 && selectedMarkerIndex < (int)markers.size())
@@ -930,14 +1052,11 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
 
     // 8. Time Signature Track Inspector
     contentComp.addChildComponent(grpTimeSigTrack);
-    lblTimeSigInfo.setText(tr("Dynamic piecewise meter and measure grid management"), juce::dontSendNotification);
-    lblTimeSigInfo.setFont(CubaseTheme::getFont(11.0f));
     lblTimeSigInfo.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     grpTimeSigTrack.addAndMakeVisible(lblTimeSigInfo);
 
     // 9. Folder Track Inspector
     contentComp.addChildComponent(grpFolderTrack);
-    lblFolderTrackSummary.setFont(CubaseTheme::getFont(11.0f));
     lblFolderTrackSummary.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
     for (auto* label : { &lblSecondaryTarget, &lblSecondaryManualRoot,
                          &lblSecondaryType, &lblSecondaryVoicing })
@@ -949,9 +1068,8 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
     lblFolderNotesTitle.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     grpFolderTrack.addAndMakeVisible(lblFolderNotesTitle);
 
-    txtFolderNotes.setMultiLine(true);
+    configureInspectorText(txtFolderNotes);
     txtFolderNotes.setReturnKeyStartsNewLine(true);
-    txtFolderNotes.setFont(CubaseTheme::getFont(11.5f));
     txtFolderNotes.setColour(juce::TextEditor::backgroundColourId, CubaseTheme::inputBackground());
     txtFolderNotes.setColour(juce::TextEditor::textColourId, CubaseTheme::textPrimary());
     txtFolderNotes.setColour(juce::TextEditor::outlineColourId, CubaseTheme::borderSubtle());
@@ -959,7 +1077,7 @@ InspectorComponent::InspectorComponent(MidiModel& model, TrackModel& tm, AudioEn
         int activeTrkId = trackModel.getActiveTrackId();
         if (auto* trk = trackModel.getTrackById(activeTrkId))
         {
-            if (trk->getType() == TrackType::Folder)
+            if (trk->getType() == TrackType::Folder && !trk->isLocked())
                 trk->setFolderNotes(txtFolderNotes.getText());
         }
     };
@@ -1095,6 +1213,7 @@ void InspectorComponent::showSectionMenu(int sectionIndex, juce::Point<int> scre
 
 InspectorComponent::~InspectorComponent()
 {
+    viewport.onAreaChanged = nullptr;
     CubaseTheme::removeListener(this);
     trackModel.removeListener(this);
     Localization::getInstance().removeListener(this);
@@ -1131,6 +1250,7 @@ void InspectorComponent::themeChanged()
     txtBorrowingPreview.setColour(juce::TextEditor::backgroundColourId, CubaseTheme::inputBackground());
     txtBorrowingPreview.setColour(juce::TextEditor::textColourId, CubaseTheme::textPrimary());
     txtBorrowingPreview.setColour(juce::TextEditor::outlineColourId, CubaseTheme::borderSubtle());
+    if (longPreview) longPreview->updateColours();
     lblChordDisplayMode.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
     lblChordTrackInfo.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
     lblModeTrackInfo.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
@@ -1246,14 +1366,13 @@ void InspectorComponent::alignNotePropertyRows()
         if (row->isVisible())
         {
             maxTitleW = std::max(maxTitleW, row->getDesiredTitleWidth(font));
-            maxMainW = std::max(maxMainW, row->getDesiredMainWidth(font));
+            if (row->hasBracketContent())
+                maxMainW = std::max(maxMainW, row->getDesiredMainWidth(font));
         }
     }
 
-    // 紧凑精致的高空间利用率列距：
-    // 第一列（标题）后紧跟 6px 间隙
+    // Only values that have a suffix participate in aligning that column.
     int unifiedTitleW = maxTitleW > 0 ? (maxTitleW + 6) : juce::roundToInt(notePt * 4.2f + 4.0f);
-    // 第二列（无括号主体）后紧跟 8px 间隙
     int unifiedMainW = maxMainW > 0 ? (maxMainW + 8) : juce::roundToInt(notePt * 6.0f + 6.0f);
 
     for (auto* row : rows)
@@ -1528,6 +1647,43 @@ void InspectorComponent::refreshReharmonizationSettings()
 
 void InspectorComponent::updateReharmonizationPreview()
 {
+    refreshReharm = true;
+    refreshVisiblePreviews();
+}
+
+void InspectorComponent::refreshVisiblePreviews()
+{
+    if (refreshingPreviews || !isVisible() || viewport.getViewArea().isEmpty()) return;
+    const juce::ScopedValueSetter<bool> refreshing(refreshingPreviews, true);
+    const auto visible = [&](int section) {
+        const auto* group = groupForSection(section);
+        return isSectionVisibleInThisDock(section) && group && group->isVisible()
+            && group->getBounds().intersects(viewport.getViewArea());
+    };
+    if (refreshReharm && visible(kReharmonizationSectionId))
+    {
+        refreshReharm = false;
+        computeReharmonizationPreview();
+    }
+    const bool shape = refreshShape && visible(kChordShapeSectionId);
+    const bool borrow = refreshBorrowing && visible(kModeBorrowingSectionId);
+    if (!shape && !borrow) return;
+    const auto selected = midiModel.getSelectedNotes();
+    const bool editable = trackModel.canEditActiveClip();
+    if (shape)
+    {
+        refreshShape = false;
+        computeShapePreview(selected, editable);
+    }
+    if (borrow)
+    {
+        refreshBorrowing = false;
+        computeBorrowingPreview(selected, trackModel.getActiveClip(), editable);
+    }
+}
+
+void InspectorComponent::computeReharmonizationPreview()
+{
     const bool chinese = Localization::getInstance().getLanguage() == Language::SimplifiedChinese;
     const auto selected = midiModel.getSelectedNotes();
     static const char* descriptions[kReharmonizationAlgorithmCount] = {
@@ -1537,8 +1693,13 @@ void InspectorComponent::updateReharmonizationPreview()
         "Chooses a chromatic third-related chord",
         "Exchanges tonic with sixth degree or fourth with second",
         "Replaces V7 with a flat-seventh dominant in a major key",
-        "Finds the closest chord within the current scale"
+        "Finds the closest chord within the current scale",
+        "Negative harmony reflection",
+        "Bartok axis substitution"
     };
+    const auto selectionHint = chinese
+        ? juce::String::fromUTF8(u8"整组选音按一个和弦处理，含选中的静音音符和琶音。")
+        : juce::String("All selected notes form one chord, including muted notes and arpeggios.");
     if (selected.empty())
     {
         for (size_t i = 0; i < reharmonizationModeButtons.size(); ++i)
@@ -1546,7 +1707,7 @@ void InspectorComponent::updateReharmonizationPreview()
             reharmonizationPlans[i] = {};
             reharmonizationModeButtons[i].setAvailability(
                 ReharmonizationModeButton::Availability::Unknown);
-            reharmonizationModeButtons[i].setTooltip(tr(descriptions[i]));
+            reharmonizationModeButtons[i].setTooltip(tr(descriptions[i]) + "\n" + selectionHint);
             reharmonizationPreviewTexts[i] = tr(descriptions[i]) + "\n" + (chinese
                 ? juce::String::fromUTF8(u8"选择和弦或琶音中的至少三个不同音高。")
                 : juce::String("Select at least three distinct chord or arpeggio tones."));
@@ -1567,7 +1728,7 @@ void InspectorComponent::updateReharmonizationPreview()
         const auto reason = plan.error.isNotEmpty() ? plan.error
             : (chinese ? juce::String::fromUTF8(u8"当前选择没有可应用的变化")
                        : juce::String("No applicable change for this selection"));
-        reharmonizationModeButtons[i].setTooltip(tr(descriptions[i]) + "\n"
+        reharmonizationModeButtons[i].setTooltip(tr(descriptions[i]) + "\n" + selectionHint + "\n"
             + (supported
                 ? (chinese ? juce::String::fromUTF8(u8"点击直接应用")
                            : juce::String("Click to apply"))
@@ -1603,6 +1764,12 @@ void InspectorComponent::updateReharmonizationPreview()
             else if (algorithm == ReharmonizationAlgorithm::BackdoorDominant)
                 line += chinese ? juce::String::fromUTF8(u8" · 后门属和弦")
                                 : juce::String::fromUTF8(u8" · backdoor dominant");
+            else if (algorithm == ReharmonizationAlgorithm::NegativeHarmony)
+                line += chinese ? juce::String::fromUTF8(u8" · 负和声轴")
+                                : juce::String::fromUTF8(u8" · negative axis");
+            else if (algorithm == ReharmonizationAlgorithm::AxisSubstitution)
+                line += chinese ? juce::String::fromUTF8(u8" · 轴心极点")
+                                : juce::String::fromUTF8(u8" · axis pole");
             else
                 line += (chinese ? juce::String::fromUTF8(u8" · 根音 ")
                                  : juce::String::fromUTF8(u8" · root "))
@@ -1691,11 +1858,13 @@ void InspectorComponent::refreshModeBorrowingSettings()
 
 void InspectorComponent::refreshChordEditingPreview()
 {
+    refreshShape = refreshBorrowing = true;
+    refreshVisiblePreviews();
+}
+
+void InspectorComponent::computeShapePreview(const std::vector<NoteEvent>& selected, bool editable)
+{
     const bool chinese = Localization::getInstance().getLanguage() == Language::SimplifiedChinese;
-    const auto selected = midiModel.getSelectedNotes();
-    const auto* track = trackModel.getActiveInstrumentTrack();
-    const auto* clip = trackModel.getActiveClip();
-    const bool editable = track != nullptr && clip != nullptr && !track->isLocked();
     bool hasChord = editable && !selected.empty();
     bool hasSeventhVoices = hasChord;
     bool hasDropTwoVoices = hasChord;
@@ -1740,7 +1909,8 @@ void InspectorComponent::refreshChordEditingPreview()
     for (auto* button : { &btnShapeMajor, &btnShapeMinor,
                           &btnShapeDiminished, &btnShapeAugmented,
                           &btnShapeSus2, &btnShapeSus4,
-                          &btnVoicingExpand, &btnVoicingContract })
+                          &btnVoicingExpand, &btnVoicingContract,
+                          &btnVoicingInvertUp, &btnVoicingInvertDown })
         button->setEnabled(hasChord);
     for (auto* button : { &btnShapeDominant7, &btnShapeMajor7,
                           &btnShapeMinor7, &btnShapeHalfDiminished7 })
@@ -1765,6 +1935,12 @@ void InspectorComponent::refreshChordEditingPreview()
             button.setColour(juce::TextButton::buttonColourId, background);
     }
 
+}
+
+void InspectorComponent::computeBorrowingPreview(const std::vector<NoteEvent>& selected,
+                                                  const MidiClip* clip, bool editable)
+{
+    const bool chinese = Localization::getInstance().getLanguage() == Language::SimplifiedChinese;
     const auto& state = AppStateManager::getInstance();
     const auto style = state.modeBorrowingStyle == 1 ? ModeBorrowingStyle::Approach
                                                        : ModeBorrowingStyle::SameTonic;
@@ -1806,8 +1982,8 @@ void InspectorComponent::refreshChordEditingPreview()
         + targetTonicName + " " + state.modeBorrowingScale;
     if (!editable)
     {
-        txtBorrowingPreview.setText(chinese ? juce::String::fromUTF8(u8"请先打开未锁定乐器轨上的 MIDI 片段。")
-                                            : juce::String("Open an unlocked MIDI clip first."), false);
+        setBorrowingPreview(chinese ? juce::String::fromUTF8(u8"请先打开未锁定乐器轨上的 MIDI 片段。")
+                                            : juce::String("Open an unlocked MIDI clip first."));
         btnApplyBorrowing.setEnabled(false);
         return;
     }
@@ -1825,7 +2001,7 @@ void InspectorComponent::refreshChordEditingPreview()
             });
         const bool ready = style == ModeBorrowingStyle::SameTonic
             && name.isNotEmpty() && sourceReady;
-        txtBorrowingPreview.setText(modeLine + "\n" + (ready
+        setBorrowingPreview(modeLine + "\n" + (ready
             ? (chinese ? juce::String::fromUTF8(u8"生成 ") : juce::String("Create ")) + name
                 + (chinese ? juce::String::fromUTF8(u8"，再用鼠标选择时间位置。")
                            : juce::String("; click a time in the piano roll."))
@@ -1836,7 +2012,7 @@ void InspectorComponent::refreshChordEditingPreview()
                 ? (chinese ? juce::String::fromUTF8(u8"目标级的音组无法可靠识别为和弦。")
                            : juce::String("The target degree does not form a recognizable chord."))
                 : (chinese ? juce::String::fromUTF8(u8"调式趋近需要先选择和弦音符。")
-                           : juce::String("Select chord notes for mode approach.")))), false);
+                           : juce::String("Select chord notes for mode approach.")))));
         btnApplyBorrowing.setEnabled(ready);
         return;
     }
@@ -1866,7 +2042,7 @@ void InspectorComponent::refreshChordEditingPreview()
     if (plan.succeeded() && !plan.hasChanges())
         lines.add(chinese ? juce::String::fromUTF8(u8"已符合目标调式，无需移动音符。")
                           : juce::String("Already fits the target mode."));
-    txtBorrowingPreview.setText(lines.joinIntoString("\n"), false);
+    setBorrowingPreview(lines.joinIntoString("\n"));
     btnApplyBorrowing.setEnabled(plan.hasChanges());
 }
 
@@ -1889,15 +2065,19 @@ void InspectorComponent::updateScaleAndKeyControls()
     keyRootCombo.setSelectedId(midiModel.getKeySignature().rootPitchClass + 1, juce::dontSendNotification);
 
     const auto& scales = ScaleDefinitions::getAllScales();
-    for (size_t i = 0; i < scales.size(); ++i)
+    bool changed = scaleTypeCombo.getNumItems() != (int)scales.size();
+    for (int i = 0; !changed && i < (int)scales.size(); ++i)
+        changed = scaleTypeCombo.getItemText(i) != scales[(size_t)i].name;
+    if (changed)
     {
-        if (scales[i].name == midiModel.getScaleName())
-        {
-            scaleTypeCombo.setSelectedId((int)i + 1, juce::dontSendNotification);
-            break;
-        }
+        scaleTypeCombo.clear(juce::dontSendNotification);
+        int id = 1;
+        for (const auto& scale : scales) scaleTypeCombo.addItem(scale.name, id++);
     }
-    btnApplyCurrentMode.setEnabled(keyRootCombo.getSelectedId() > 0
+    const auto* current = ScaleDefinitions::findScale(midiModel.getScaleName());
+    scaleTypeCombo.setSelectedId(current ? (int)(current - scales.data()) + 1 : 0, juce::dontSendNotification);
+    if (!current) scaleTypeCombo.setText(midiModel.getScaleName(), juce::dontSendNotification);
+    btnApplyCurrentMode.setEnabled(canWriteModeTrack() && keyRootCombo.getSelectedId() > 0
                                    && scaleTypeCombo.getSelectedId() > 0);
 }
 
@@ -1930,8 +2110,8 @@ void InspectorComponent::languageChanged()
     btnSecondaryDominant.setButtonText(chinese ? juce::String::fromUTF8(u8"生成并放置")
                                              : juce::String("Generate & Place"));
     btnSecondaryDominant.setTooltip(chinese
-        ? juce::String::fromUTF8(u8"为所选目标音或和弦生成副属和弦，再在钢琴卷帘窗中选择放置位置。")
-        : juce::String("Generate a secondary dominant for the selected target, then place it in the piano roll."));
+        ? juce::String::fromUTF8(u8"选中可识别的目标和弦，再在卷帘窗中放置副属和弦。单音可在设置中选择逐音生成或固定目标根音。")
+        : juce::String("Select a recognizable target chord, then place its secondary dominant in the piano roll. For a single note, choose Each selected note or a fixed root in Settings."));
     btnReharmOptions.setButtonText(secondarySettingsExpanded
         ? (chinese ? juce::String::fromUTF8(u8"收起") : juce::String("Hide"))
         : (chinese ? juce::String::fromUTF8(u8"设置") : juce::String("Settings")));
@@ -1965,11 +2145,13 @@ void InspectorComponent::languageChanged()
         juce::String::fromUTF8(u8"色彩三度"),
         juce::String::fromUTF8(u8"功能替代"),
         juce::String::fromUTF8(u8"后门属和弦"),
-        juce::String::fromUTF8(u8"调内平滑")
+        juce::String::fromUTF8(u8"调内平滑"),
+        juce::String::fromUTF8(u8"负和声"),
+        juce::String::fromUTF8(u8"轴心替代")
     };
     static const char* shortNamesEn[kReharmonizationAlgorithmCount] = {
         "Common tones", "Tritone", "Parallel mode", "Chromatic 3rd",
-        "Function", "Backdoor", "Smooth"
+        "Function", "Backdoor", "Smooth", "Negative", "Axis sub"
     };
     for (size_t i = 0; i < reharmonizationModeButtons.size(); ++i)
         reharmonizationModeButtons[i].setButtonText(chinese
@@ -2003,6 +2185,12 @@ void InspectorComponent::languageChanged()
                                           : juce::String("Keep the bass and chord tones while bringing voices closer evenly."));
     btnVoicingDrop2.setTooltip(chinese ? juce::String::fromUTF8(u8"将四声部和弦中第二高音降低一个八度。")
                                       : juce::String("Lower the second-highest voice of a four-note chord by one octave."));
+    btnVoicingInvertUp.setButtonText(chinese ? juce::String::fromUTF8(u8"转位上翻") : juce::String("Invert Up"));
+    btnVoicingInvertDown.setButtonText(chinese ? juce::String::fromUTF8(u8"转位下翻") : juce::String("Invert Down"));
+    btnVoicingInvertUp.setTooltip(chinese ? juce::String::fromUTF8(u8"将最低声部移高八度至最高音上方，形成上一转位。")
+                                          : juce::String("Raise the lowest voice above the highest voice (Ctrl+Up)."));
+    btnVoicingInvertDown.setTooltip(chinese ? juce::String::fromUTF8(u8"将最高声部移低八度至最低音下方，形成下一转位。")
+                                            : juce::String("Lower the highest voice below the lowest voice (Ctrl+Down)."));
     static const char8_t* stackNamesZh[8] = {
         u8"+大", u8"+小", u8"+属", u8"+调内",
         u8"−大", u8"−小", u8"−属", u8"−调内"
@@ -2078,9 +2266,9 @@ void InspectorComponent::languageChanged()
                                             : juce::String("Apply / Place Chord"));
     borrowingStyleCombo.clear(juce::dontSendNotification);
     borrowingStyleCombo.addItem(chinese ? juce::String::fromUTF8(u8"同主音 · 借用目标级和弦")
-                                         : juce::String("Same tonic · borrow degree chord"), 1);
-    borrowingStyleCombo.addItem(chinese ? juce::String::fromUTF8(u8"调式趋近 · 保留原根音与共同音")
-                                         : juce::String("Mode approach · keep root and common tones"), 2);
+                                         : juce::String::fromUTF8(u8"Same tonic · borrow chord"), 1);
+    borrowingStyleCombo.addItem(chinese ? juce::String::fromUTF8(u8"调式趋近 · 保留根音和共同音")
+                                         : juce::String::fromUTF8(u8"Approach · keep root & common tones"), 2);
     borrowingDegreeCombo.clear(juce::dontSendNotification);
     borrowingDegreeCombo.addItem(chinese ? juce::String::fromUTF8(u8"沿用原和弦根音 / 无选择时 I 级")
                                          : juce::String("Keep root / I if empty"), 1);
@@ -2089,23 +2277,38 @@ void InspectorComponent::languageChanged()
         borrowingDegreeCombo.addItem(degrees[i], i + 2);
     refreshModeBorrowingSettings();
     grpChordTrack.setText(chinese ? juce::String::fromUTF8(u8"和弦轨") : juce::String("Chord Track"));
+    lblChordDisplayMode.setText(chinese ? juce::String::fromUTF8(u8"显示") : juce::String("Display"),
+                                juce::dontSendNotification);
+    chordDisplayModeCombo.clear(juce::dontSendNotification);
+    chordDisplayModeCombo.addItem(chinese ? juce::String::fromUTF8(u8"和弦名 + 罗马级数") : juce::String("Name + numeral"), 1);
+    chordDisplayModeCombo.addItem(chinese ? juce::String::fromUTF8(u8"仅和弦名") : juce::String("Chord name"), 2);
+    chordDisplayModeCombo.addItem(chinese ? juce::String::fromUTF8(u8"仅罗马级数") : juce::String("Roman numeral"), 3);
+    chordDisplayModeCombo.addItem(chinese ? juce::String::fromUTF8(u8"罗马级数 + 和弦性质") : juce::String("Numeral + quality"), 4);
+    chordDisplayModeCombo.setSelectedId((int)trackModel.getChordDisplayMode() + 1, juce::dontSendNotification);
+    lblChordTrackInfo.setText(tr("Extracts polyphonic MIDI harmonies to Chord blocks"), juce::dontSendNotification);
     btnExtractChordsFromMidi.setButtonText(chinese ? juce::String::fromUTF8(u8"从 MIDI 提取和弦")
                                                   : juce::String("Extract Chords"));
     grpModeTrack.setText(chinese ? juce::String::fromUTF8(u8"调式轨") : juce::String("Mode Track"));
+    lblModeTrackInfo.setText(tr("Governs tonality, scales, and chromatic modal guidance"), juce::dontSendNotification);
     btnAnalyzeAndPopulateModes.setButtonText(chinese ? juce::String::fromUTF8(u8"分析并填充调式")
                                                     : juce::String("Analyze Modes"));
     grpMarkerTrack.setText(chinese ? juce::String::fromUTF8(u8"标记轨") : juce::String("Markers"));
+    lblMarkerTrackInfo.setText(tr("Pure arrangement milestones with overlapping stacking"), juce::dontSendNotification);
+    lblMarkerStartTitle.setText(tr("Start") + ":", juce::dontSendNotification);
+    lblMarkerLengthTitle.setText(tr("Len") + ":", juce::dontSendNotification);
+    btnJumpToMarker.setButtonText(chinese ? juce::String::fromUTF8(u8"跳转到标记") : juce::String("Jump to Marker"));
     lblMarkerNameTitle.setText(tr("Name") + ":", juce::dontSendNotification);
     lblMarkerColorTitle.setText(tr("Color") + ":", juce::dontSendNotification);
     btnAddMarkerAtPlayhead.setButtonText(chinese ? juce::String::fromUTF8(u8"在播放位置添加")
                                                 : juce::String("Add at Playhead"));
     btnDeleteMarker.setButtonText(tr("Delete Marker"));
     grpTimeSigTrack.setText(chinese ? juce::String::fromUTF8(u8"拍号轨") : juce::String("Time Sig."));
+    lblTimeSigInfo.setText(tr("Dynamic piecewise meter and measure grid management"), juce::dontSendNotification);
     btnApplyCandidate.setButtonText(chinese ? juce::String::fromUTF8(u8"应用所选调式")
                                               : juce::String("Apply Selected Mode"));
     btnApplyCandidateToRange.setButtonText(chinese
         ? juce::String::fromUTF8(u8"应用当前所选范围到调式轨")
-        : juce::String("Apply Selection Range to Mode Track"));
+        : juce::String("Apply Range to Mode Track"));
     btnApplyCandidateToRange.setTooltip(chinese
         ? juce::String::fromUTF8(u8"选中多个音符后，将候选调式写入音符覆盖的时间范围；范围内已有的调式块会更新调式并保留原时间。")
         : juce::String("Use the selected notes' span; update intersecting mode blocks without changing their timing."));
@@ -2174,7 +2377,7 @@ void InspectorComponent::updateVstSelection()
     vstPluginCombo.setTextWhenNothingSelected(tr("Select Instrument"));
     const auto* track = trackModel.getTrackById(trackModel.getActiveTrackId());
     const bool isInstrument = track != nullptr && track->getType() == TrackType::Instrument;
-    vstPluginCombo.setEnabled(isInstrument);
+    vstPluginCombo.setEnabled(isInstrument && !track->isLocked());
     if (!isInstrument)
     {
         vstPluginCombo.setSelectedId(0, juce::dontSendNotification);
@@ -2210,7 +2413,7 @@ void InspectorComponent::updateVstInfo()
     const bool assigned = track != nullptr && track->getType() == TrackType::Instrument
         && track->getAssignedVstName().isNotEmpty();
     const bool loaded = audioEngine.getVstHostManager().hasLoadedPlugin(id);
-    btnOpenEditor.setEnabled(loaded || assigned);
+    btnOpenEditor.setEnabled(track && !track->isLocked() && (loaded || assigned));
     btnOpenEditor.setButtonText(tr(assigned && !loaded ? "Retry Load" : "Open Instrument"));
     const auto error = audioEngine.getTrackInstrumentError(id);
     btnOpenEditor.setTooltip(error);
@@ -2396,8 +2599,8 @@ void InspectorComponent::ModeCandidateListModel::selectedRowsChanged(int)
             owner.modeCandidatesList.selectRow(row + 1);
         return;
     }
-    owner.btnApplyCandidate.setEnabled(owner.candidateIndexForRow(row) >= 0);
-    owner.btnApplyCandidateToRange.setEnabled(owner.candidateIndexForRow(row) >= 0
+    owner.btnApplyCandidate.setEnabled(owner.canWriteModeTrack() && owner.candidateIndexForRow(row) >= 0);
+    owner.btnApplyCandidateToRange.setEnabled(owner.canWriteModeTrack() && owner.candidateIndexForRow(row) >= 0
         && owner.midiModel.getSelectedNotes().size() >= 2);
 }
 
@@ -2539,9 +2742,9 @@ void InspectorComponent::showModeCandidates(const AnalysisResult& result, bool f
     btnGroupByType.setVisible(!cachedCandidates.empty());
     modeCandidatesList.setVisible(!cachedCandidates.empty());
     btnApplyCandidate.setVisible(!cachedCandidates.empty());
-    btnApplyCandidate.setEnabled(!cachedCandidates.empty());
+    btnApplyCandidate.setEnabled(canWriteModeTrack() && !cachedCandidates.empty());
     btnApplyCandidateToRange.setVisible(!cachedCandidates.empty());
-    btnApplyCandidateToRange.setEnabled(!cachedCandidates.empty()
+    btnApplyCandidateToRange.setEnabled(canWriteModeTrack() && !cachedCandidates.empty()
         && midiModel.getSelectedNotes().size() >= 2);
     resized();
     modeCandidatesList.repaint();
@@ -2559,30 +2762,8 @@ void InspectorComponent::updateModePossibilities()
 
 void InspectorComponent::runModeRecommendation()
 {
-    std::vector<NoteEvent> notes;
-    if (auto* track = trackModel.getTrackById(trackModel.getActiveTrackId()))
-    {
-        if (track->getType() == TrackType::Instrument)
-        {
-            for (const auto& clip : track->getClips())
-                for (const auto& note : clip.notes)
-                {
-                    NoteEvent shifted = note;
-                    shifted.startBeat += clip.startBeat;
-                    notes.push_back(shifted);
-                }
-        }
-    }
-    if (notes.empty())
-        notes = midiModel.getNotes();
-
-    AnalysisResult result;
-    if (!notes.empty())
-    {
-        const double barLength = (double)midiModel.getTimeSigNumerator()
-            * (4.0 / (double)midiModel.getTimeSigDenominator());
-        result = ModeAnalyzer::analyze(notes, 24, barLength);
-    }
+    const auto notes = TrackAnalysis::collectNotes(midiModel, trackModel);
+    const auto result = ModeAnalyzer::analyze(notes, 24, 4.0, &trackModel);
     showModeCandidates(result, false);
 }
 
@@ -2606,7 +2787,7 @@ void InspectorComponent::applyModeCandidate(int index)
 void InspectorComponent::applyModeChoice(int tonicPc, const juce::String& scaleName,
                                          bool includeCandidateFallback)
 {
-    if (tonicPc < 0 || tonicPc >= 12 || scaleName.isEmpty()) return;
+    if (!canWriteModeTrack() || tonicPc < 0 || tonicPc >= 12 || scaleName.isEmpty()) return;
     const auto tonicName = ScaleDefinitions::getPreferredTonicName(tonicPc, scaleName);
     const auto beforeKey = midiModel.getKeySignature();
     const auto beforeScale = midiModel.getScaleName();
@@ -2679,6 +2860,7 @@ void InspectorComponent::applyModeChoice(int tonicPc, const juce::String& scaleN
 
 void InspectorComponent::applyModeCandidateToSelectedRange(int index)
 {
+    if (!canWriteModeTrack()) return;
     if (index < 0 || index >= (int)cachedCandidates.size()) return;
     const auto selected = midiModel.getSelectedNotes();
     if (selected.size() < 2) return;
@@ -2738,28 +2920,7 @@ void InspectorComponent::applyModeCandidateToSelectedRange(int index)
 
 void InspectorComponent::analyzeAndPopulateModeTrack()
 {
-    // Find active instrument track or first instrument track with notes
-    std::vector<NoteEvent> notes;
-    for (auto& t : trackModel.getTracks())
-    {
-        if (t->getType() == TrackType::Instrument && !t->getClips().empty())
-        {
-            for (const auto& clip : t->getClips())
-            {
-                for (const auto& n : clip.notes)
-                {
-                    NoteEvent shifted = n;
-                    shifted.startBeat += clip.startBeat;
-                    notes.push_back(shifted);
-                }
-            }
-            if (!notes.empty()) break;
-        }
-    }
-
-    if (notes.empty())
-        notes = midiModel.getNotes();
-
+    const auto notes = TrackAnalysis::collectNotes(midiModel, trackModel);
     if (notes.empty())
     {
         juce::AlertWindow::showMessageBoxAsync(
@@ -2781,30 +2942,17 @@ void InspectorComponent::analyzeAndPopulateModeTrack()
     if (modeTrack->isLocked())
         return;
 
-    // Run analysis with dynamic meter
-    double barLen = (double)midiModel.getTimeSigNumerator() * (4.0 / (double)midiModel.getTimeSigDenominator());
-    auto result = ModeAnalyzer::analyze(notes, 5, barLen);
-
-    double maxBeat = 32.0;
-    for (const auto& n : notes)
-        maxBeat = std::max(maxBeat, n.startBeat + n.lengthBeats);
-
+    const auto result = ModeAnalyzer::analyze(notes, 5, 4.0, &trackModel);
+    if (result.topCandidates.empty()) return;
     const auto beforeModes = modeTrack->getModes();
-    int64_t nextModeId = juce::Time::currentTimeMillis();
-    for (const auto& existing : beforeModes)
-        nextModeId = std::max(nextModeId, existing.id + 1);
-
-    std::vector<ModeEvent> newModes;
     ModeEvent me;
-    me.id = nextModeId;
-    me.startBeat = 0.0;
-    me.lengthBeats = std::max(16.0, std::ceil(maxBeat / 4.0) * 4.0);
     me.name = result.bestTonic + " " + result.bestScale;
     me.tonic = result.bestTonic;
     me.tonicPc = result.bestTonicPc;
     me.scaleName = result.bestScale;
     me.color = CubaseTheme::accentCyan();
-    newModes.push_back(me);
+    const auto newModes = TrackAnalysis::fillModes(notes, trackModel, *modeTrack, me);
+    if (newModes == beforeModes) return;
 
     UndoActionHelper::performAtomic(&undoManager,
         new ModifyModesUndoAction(trackModel, modeTrack->getId(), beforeModes, newModes, "Analyze & Populate Modes"),
@@ -2813,7 +2961,7 @@ void InspectorComponent::analyzeAndPopulateModeTrack()
     juce::AlertWindow::showMessageBoxAsync(
         juce::AlertWindow::InfoIcon,
         tr("Analyze & Populate Modes"),
-        "Mode track populated with: " + me.name);
+        tr("Mode track populated with") + " " + me.name);
 }
 
 void InspectorComponent::updateNoteInfo()
@@ -2838,7 +2986,8 @@ void InspectorComponent::updateNoteInfo()
         const auto& n = selected[0];
         lblSelectionCount.setText(tr("1 Note Selected"), juce::dontSendNotification);
 
-        juce::String pitchStr = ScaleDefinitions::getPitchName(n.pitch) + juce::String((n.pitch / 12) - 1)
+        const auto layout = midiModel.getEffectiveLayoutAtBeat(n.startBeat, &trackModel);
+        juce::String pitchStr = layout.pitchLabel(n.pitch)
                                 + " (" + juce::String(n.pitch) + ")";
         lblNotePitch.setText(juce::String::fromUTF8(u8"音符音高: ") + pitchStr, juce::dontSendNotification);
         lblNoteStart.setText(juce::String::fromUTF8(u8"起始位置: ") + juce::String(n.startBeat, 2)
@@ -2848,7 +2997,6 @@ void InspectorComponent::updateNoteInfo()
         lblNoteVelocity.setText(juce::String::fromUTF8(u8"按键力度: ") + juce::String((int)(n.velocity * 127)), juce::dontSendNotification);
 
         // Music theory: Context scale degree and multi-dimensional modal function
-        auto layout = midiModel.getEffectiveLayoutAtBeat(n.startBeat, &trackModel);
         int tonicPc = layout.tonicPc;
         int pc = ((n.pitch % 12) + 12) % 12;
         int rel = (pc - tonicPc + 12) % 12;
@@ -2867,8 +3015,10 @@ void InspectorComponent::updateNoteInfo()
         lblSelectionCount.setText(juce::String((int)selected.size()) + " " + tr("Notes Selected"), juce::dontSendNotification);
         int p1 = selected[0].pitch;
         int p2 = selected[1].pitch;
-        juce::String p1Str = ScaleDefinitions::getPitchName(p1) + juce::String((p1 / 12) - 1);
-        juce::String p2Str = ScaleDefinitions::getPitchName(p2) + juce::String((p2 / 12) - 1);
+        const auto firstLayout = midiModel.getEffectiveLayoutAtBeat(selected[0].startBeat, &trackModel);
+        const auto secondLayout = midiModel.getEffectiveLayoutAtBeat(selected[1].startBeat, &trackModel);
+        const auto p1Str = firstLayout.pitchLabel(p1);
+        const auto p2Str = secondLayout.pitchLabel(p2);
         lblNotePitch.setText(juce::String::fromUTF8(u8"音符音高: ") + p1Str + " / " + p2Str, juce::dontSendNotification);
         lblNoteStart.setText(juce::String::fromUTF8(u8"起始位置: (多值)"), juce::dontSendNotification);
         lblNoteLength.setText(juce::String::fromUTF8(u8"音符长度: (多值)"), juce::dontSendNotification);
@@ -2904,12 +3054,8 @@ void InspectorComponent::updateNoteInfo()
         juce::String intFull = intName + " (" + juce::String(diff) + juce::String::fromUTF8(u8"个半音)");
         lblNoteInterval.setText(juce::String::fromUTF8(u8"两音音程: ") + intFull, juce::dontSendNotification);
 
-        auto layout = midiModel.getEffectiveLayoutAtBeat(selected[0].startBeat, &trackModel);
-        int tonicPc = layout.tonicPc;
-        int rel1 = (((p1 % 12) + 12) % 12 - tonicPc + 12) % 12;
-        int rel2 = (((p2 % 12) + 12) % 12 - tonicPc + 12) % 12;
-        auto m1 = ModalFunctionEngine::lookup(layout.scaleName, rel1);
-        auto m2 = ModalFunctionEngine::lookup(layout.scaleName, rel2);
+        const auto m1 = ModalFunctionEngine::lookup(firstLayout.scaleName, (p1 - firstLayout.tonicPc + 12) % 12);
+        const auto m2 = ModalFunctionEngine::lookup(secondLayout.scaleName, (p2 - secondLayout.tonicPc + 12) % 12);
 
         lblNoteScaleDegree.setText(juce::String::fromUTF8(u8"两音级数: ") + m1.degree + " / " + m2.degree, juce::dontSendNotification);
         lblNoteFunctionalRole.setText(juce::String::fromUTF8(u8"调式功能: ") + m1.functionalRole + " / " + m2.functionalRole, juce::dontSendNotification);
@@ -2968,7 +3114,7 @@ void InspectorComponent::resized()
         juce::String summary = chinese ? juce::String::fromUTF8(u8"音频片段：") : juce::String("Audio clips: ");
         summary << (int)activeTrack->getAudioClips().size();
         if (missing > 0)
-            summary << (chinese ? juce::String::fromUTF8(u8"  ·  丢失文件：") : juce::String("  ·  Missing: ")) << missing;
+            summary << juce::String::fromUTF8(chinese ? u8"  ·  丢失文件：" : u8"  ·  Missing: ") << missing;
         lblAudioStatus.setText(summary, juce::dontSendNotification);
         btnAudioMute.setToggleState(activeTrack->isMuted(), juce::dontSendNotification);
         btnAudioSolo.setToggleState(activeTrack->isSolo(), juce::dontSendNotification);
@@ -2986,9 +3132,41 @@ void InspectorComponent::resized()
     constexpr int headerBodyTop = 34;
     constexpr int bodyBottom = 10;
     constexpr int moduleGap = 10;
-    constexpr int reharmonizationPreviewHeight = 64;
+    constexpr int reharmonizationPreviewHeight = 84;
+    constexpr int borrowingPreviewHeight = 104;
     const auto& appState = AppStateManager::getInstance();
     const bool compactControls = contentW < 230;
+    const int bodyWidth = std::max(1, contentW - 28);
+    const bool stackModeActions = bodyWidth < 148;
+    const int borrowingModeRowHeight = compactControls ? 58 : 27;
+    const int reharmonizationColumns = contentW >= 270 ? 3 : contentW >= 172 ? 2 : 1;
+    const HintLabel* trackHint = trkType == TrackType::Chord ? &lblChordTrackInfo
+        : trkType == TrackType::Mode ? &lblModeTrackInfo
+        : trkType == TrackType::Marker ? &lblMarkerTrackInfo
+        : trkType == TrackType::TimeSignature ? &lblTimeSigInfo
+        : trkType == TrackType::Folder ? &lblFolderTrackSummary
+        : trkType == TrackType::Audio ? &lblAudioStatus : nullptr;
+    const int trackHintHeight = trackHint ? trackHint->heightForWidth(bodyWidth) : 0;
+    const int modeHintHeight = !trackHint && isSectionVisibleInThisDock(1)
+        ? lblModeAnalysisConfidence.heightForWidth(bodyWidth) : 22;
+
+    // Keep the entire selected option readable in either language, including
+    // the space consumed by the label borders and the ComboBox arrow.
+    int secondaryLabelWidth = 0;
+    int secondaryValueWidth = 0;
+    if (secondarySettingsExpanded && !compactControls)
+    {
+        for (const auto* label : { &lblSecondaryTarget, &lblSecondaryManualRoot,
+                                  &lblSecondaryType, &lblSecondaryVoicing })
+            secondaryLabelWidth = std::max(secondaryLabelWidth,
+                juce::GlyphArrangement::getStringWidthInt(label->getFont(), label->getText()) + 12);
+        const auto font = CubaseTheme::getFont(12.0f);
+        for (const auto* combo : { &secondaryTargetCombo, &secondaryVoicingCombo })
+            for (int i = 0; i < combo->getNumItems(); ++i)
+                secondaryValueWidth = std::max(secondaryValueWidth,
+                    juce::GlyphArrangement::getStringWidthInt(font, combo->getItemText(i)) + 32);
+    }
+    const bool stackSecondary = compactControls || bodyWidth < secondaryLabelWidth + 4 + secondaryValueWidth;
     const float noteFontPt = (float)std::clamp(appState.notePropertyFontSizePt, 9, 24);
     const bool compactNotes = contentW < std::max(220, juce::roundToInt(noteFontPt * 18.0f));
     const int noteLineH = std::max(18, (int)std::round(
@@ -3011,8 +3189,9 @@ void InspectorComponent::resized()
                     + (int)appState.noteShowInterval;
                 return headerBodyTop + noteLineH + properties * notePropertyH + bodyBottom;
             }
-            case 1: return (compactControls ? 192 : 164)
-                + (cachedCandidates.empty() ? 0 : 288);
+            case 1: return (compactControls ? 170 : 142) + modeHintHeight
+                + (stackModeActions ? 28 : 0)
+                + (cachedCandidates.empty() ? 0 : 288 + (stackModeActions ? 42 : 0));
             case 2:
             {
                 const float pt = (float)std::clamp(appState.chordAnalysisFontSizePt, 10, 48);
@@ -3030,32 +3209,36 @@ void InspectorComponent::resized()
             {
                 const int optionCount = appState.secondaryDominantTargetSource == 3 ? 4 : 3;
                 return 118 + (secondarySettingsExpanded
-                    ? optionCount * (compactControls ? 48 : 28) : 0);
+                    ? optionCount * (stackSecondary ? 48 : 28) : 0);
             }
-            case 5: return compactControls ? 182 : 164;
-            case 6: return 160;
-            case 7: return compactControls ? 378 : 344;
-            case 8: return 104;
-            case 9: return 224;
+            case 5: return headerBodyTop + bodyBottom + 28 + 6 + (compactControls ? 46 : 24)
+                + 6 + trackHintHeight;
+            case 6: return headerBodyTop + bodyBottom + 28 + 6 + 24 + 4 + trackHintHeight;
+            case 7: return (compactControls ? 358 : 324) + trackHintHeight;
+            case 8: return headerBodyTop + bodyBottom + trackHintHeight;
+            case 9: return 164 + trackHintHeight;
             case 10:
             {
-                const int columns = contentW >= 270 ? 3 : 2;
+                const int columns = reharmonizationColumns;
                 const int rows = (kReharmonizationAlgorithmCount + columns - 1) / columns;
                 return headerBodyTop + bodyBottom + rows * 30 + (rows - 1) * 6
                     + 6 + reharmonizationPreviewHeight + 2;
             }
-            case 11: return 252;
+            case 11: return 228 + trackHintHeight;
             case 12:
             {
                 const int columns = contentW >= 280 ? 5 : contentW >= 210 ? 4 : 3;
                 const int rows = (10 + columns - 1) / columns;
                 return headerBodyTop + bodyBottom + 18 + 4
-                    + rows * 26 + (rows - 1) * 4 + 8 + 26 + 8 + 26
+                    + rows * 26 + (rows - 1) * 4 + 8 + 26 + 4 + 26 + 8 + 26
                     + (appState.showChordStackDirections ? 6 + 26 + 4 + 26 : 0) + 2;
             }
-            case 13: return (appState.modeBorrowingStyle == 0 ? 364 : 332)
-                + (borrowingSourceSettingsExpanded
-                    ? (appState.modeBorrowingCustomSource ? 71 : 36) : 0);
+            case 13: return headerBodyTop + bodyBottom + 27 + 8 + 46
+                + (borrowingSourceSettingsExpanded ? 8 + 28
+                    + (appState.modeBorrowingCustomSource ? 8 + borrowingModeRowHeight : 0) : 0)
+                + 10 + 18 + 2 + borrowingModeRowHeight + 10
+                + (appState.modeBorrowingStyle == 0 ? 27 + 8 : 0)
+                + 8 + borrowingPreviewHeight + 8 + 30;
             case kQuickChordSectionId: return quickChordModuleHeight(contentW);
             default: return 0;
         }
@@ -3108,7 +3291,7 @@ void InspectorComponent::resized()
         {
             grpAudioTrack.setBounds(area.removeFromTop(sectionHeight(kAudioTrackSectionId)));
             auto audioArea = bodyArea(grpAudioTrack);
-            lblAudioStatus.setBounds(audioArea.removeFromTop(24));
+            lblAudioStatus.setBounds(audioArea.removeFromTop(trackHintHeight));
             audioArea.removeFromTop(5);
             btnImportAudio.setBounds(audioArea.removeFromTop(30));
             audioArea.removeFromTop(8);
@@ -3160,7 +3343,7 @@ void InspectorComponent::resized()
                 chordDisplayModeCombo.setBounds(modeRow);
             }
             chordArea.removeFromTop(6);
-            lblChordTrackInfo.setBounds(chordArea.removeFromTop(44));
+            lblChordTrackInfo.setBounds(chordArea);
         }
         return;
     }
@@ -3187,7 +3370,7 @@ void InspectorComponent::resized()
             modeArea.removeFromTop(6);
             btnModeTrackOverride.setBounds(modeArea.removeFromTop(24));
             modeArea.removeFromTop(4);
-            lblModeTrackInfo.setBounds(modeArea.removeFromTop(44));
+            lblModeTrackInfo.setBounds(modeArea);
         }
         return;
     }
@@ -3210,7 +3393,7 @@ void InspectorComponent::resized()
             grpMarkerTrack.setBounds(area.removeFromTop(sectionHeight(7)));
 
             auto markerArea = bodyArea(grpMarkerTrack);
-            lblMarkerTrackInfo.setBounds(markerArea.removeFromTop(20));
+            lblMarkerTrackInfo.setBounds(markerArea.removeFromTop(trackHintHeight));
             markerArea.removeFromTop(4);
 
             markerListBox.setBounds(markerArea.removeFromTop(90));
@@ -3280,7 +3463,7 @@ void InspectorComponent::resized()
             grpTimeSigTrack.setBounds(area.removeFromTop(sectionHeight(8)));
 
             auto tsArea = bodyArea(grpTimeSigTrack);
-            lblTimeSigInfo.setBounds(tsArea.removeFromTop(50));
+            lblTimeSigInfo.setBounds(tsArea);
         }
         return;
     }
@@ -3303,7 +3486,7 @@ void InspectorComponent::resized()
             grpFolderTrack.setBounds(area.removeFromTop(sectionHeight(9)));
 
             auto fArea = bodyArea(grpFolderTrack);
-            lblFolderTrackSummary.setBounds(fArea.removeFromTop(60));
+            lblFolderTrackSummary.setBounds(fArea.removeFromTop(trackHintHeight));
             fArea.removeFromTop(4);
             lblFolderNotesTitle.setBounds(fArea.removeFromTop(20));
             fArea.removeFromTop(2);
@@ -3381,30 +3564,37 @@ void InspectorComponent::resized()
                 }
                 scaleArea.removeFromTop(6);
 
-                auto modeActionRow = scaleArea.removeFromTop(22);
-                const int actionWidth = (modeActionRow.getWidth() - 6) / 2;
-                btnApplyCurrentMode.setBounds(modeActionRow.removeFromLeft(actionWidth));
-                modeActionRow.removeFromLeft(6);
-                btnCustomScale.setBounds(modeActionRow);
-                scaleArea.removeFromTop(6);
+                const auto placePair = [&](juce::Button& first, juce::Button& second, int height)
+                {
+                    auto row = scaleArea.removeFromTop(height);
+                    if (stackModeActions)
+                    {
+                        first.setBounds(row);
+                        scaleArea.removeFromTop(6);
+                        row = scaleArea.removeFromTop(height);
+                    }
+                    else
+                    {
+                        first.setBounds(row.removeFromLeft((row.getWidth() - 6) / 2));
+                        row.removeFromLeft(6);
+                    }
+                    second.setBounds(row);
+                    scaleArea.removeFromTop(6);
+                };
+                placePair(btnApplyCurrentMode, btnCustomScale, 22);
 
                 btnAnalyzeMode.setBounds(scaleArea.removeFromTop(26));
                 scaleArea.removeFromTop(6);
-                lblModeAnalysisConfidence.setBounds(scaleArea.removeFromTop(22));
+                lblModeAnalysisConfidence.setBounds(scaleArea.removeFromTop(modeHintHeight));
                 scaleArea.removeFromTop(6);
                 if (!cachedCandidates.empty())
                 {
-                    auto groupRow = scaleArea.removeFromTop(24);
-                    const int groupWidth = (groupRow.getWidth() - 6) / 2;
-                    btnGroupByTonic.setBounds(groupRow.removeFromLeft(groupWidth));
-                    groupRow.removeFromLeft(6);
-                    btnGroupByType.setBounds(groupRow);
-                    scaleArea.removeFromTop(6);
+                    placePair(btnGroupByTonic, btnGroupByType, 24);
                     modeCandidatesList.setBounds(scaleArea.removeFromTop(190));
                     scaleArea.removeFromTop(6);
                     btnApplyCandidate.setBounds(scaleArea.removeFromTop(24));
                     scaleArea.removeFromTop(6);
-                    btnApplyCandidateToRange.setBounds(scaleArea.removeFromTop(24));
+                    btnApplyCandidateToRange.setBounds(scaleArea.removeFromTop(stackModeActions ? 36 : 24));
                 }
                 area.removeFromTop(moduleGap);
             }
@@ -3511,8 +3701,8 @@ void InspectorComponent::resized()
                 btnReharmOptions.setBounds(reharmArea.removeFromTop(26));
                 reharmArea.removeFromTop(6);
 
-                auto layoutOption = [&reharmArea, compactControls](juce::Label& label, juce::ComboBox& combo) {
-                    if (compactControls)
+                auto layoutOption = [&](juce::Label& label, juce::ComboBox& combo) {
+                    if (stackSecondary)
                     {
                         label.setBounds(reharmArea.removeFromTop(17));
                         reharmArea.removeFromTop(2);
@@ -3522,8 +3712,8 @@ void InspectorComponent::resized()
                     else
                     {
                         auto row = reharmArea.removeFromTop(24);
-                        label.setBounds(row.removeFromLeft(58));
-                        row.removeFromLeft(3);
+                        label.setBounds(row.removeFromLeft(secondaryLabelWidth));
+                        row.removeFromLeft(4);
                         combo.setBounds(row);
                         reharmArea.removeFromTop(4);
                     }
@@ -3554,7 +3744,7 @@ void InspectorComponent::resized()
             {
                 grpReharmonization.setBounds(area.removeFromTop(sectionHeight(10)));
                 auto editArea = bodyArea(grpReharmonization);
-                const int columns = contentW >= 270 ? 3 : 2;
+                const int columns = reharmonizationColumns;
                 for (int first = 0; first < kReharmonizationAlgorithmCount; first += columns)
                 {
                     auto buttonRow = editArea.removeFromTop(30);
@@ -3613,6 +3803,12 @@ void InspectorComponent::resized()
                     voicingRow.removeFromLeft(6);
                 }
                 btnVoicingDrop2.setBounds(voicingRow);
+                body.removeFromTop(4);
+                auto invertRow = body.removeFromTop(26);
+                const int halfInv = std::max(1, (invertRow.getWidth() - 6) / 2);
+                btnVoicingInvertUp.setBounds(invertRow.removeFromLeft(halfInv));
+                invertRow.removeFromLeft(6);
+                btnVoicingInvertDown.setBounds(invertRow);
                 body.removeFromTop(8);
                 auto naturalRow = body.removeFromTop(26);
                 const int naturalWidth = std::max(1, (naturalRow.getWidth() - 4) / 2);
@@ -3658,6 +3854,20 @@ void InspectorComponent::resized()
             {
                 grpModeBorrowing.setBounds(area.removeFromTop(sectionHeight(kModeBorrowingSectionId)));
                 auto body = bodyArea(grpModeBorrowing);
+                const auto layoutMode = [&](juce::ComboBox& root, juce::ComboBox& scale) {
+                    auto row = body.removeFromTop(borrowingModeRowHeight);
+                    if (compactControls)
+                    {
+                        root.setBounds(row.removeFromTop(27));
+                        row.removeFromTop(4);
+                    }
+                    else
+                    {
+                        root.setBounds(row.removeFromLeft(54));
+                        row.removeFromLeft(6);
+                    }
+                    scale.setBounds(row);
+                };
                 borrowingStyleCombo.setBounds(body.removeFromTop(27));
                 body.removeFromTop(8);
                 btnBorrowingSourceDisclosure.setBounds(body.removeFromTop(46));
@@ -3672,19 +3882,13 @@ void InspectorComponent::resized()
                     if (appState.modeBorrowingCustomSource)
                     {
                         body.removeFromTop(8);
-                        auto sourceRow = body.removeFromTop(27);
-                        borrowingSourceRootCombo.setBounds(sourceRow.removeFromLeft(54));
-                        sourceRow.removeFromLeft(6);
-                        borrowingSourceScaleCombo.setBounds(sourceRow);
+                        layoutMode(borrowingSourceRootCombo, borrowingSourceScaleCombo);
                     }
                 }
                 body.removeFromTop(10);
                 lblBorrowingTarget.setBounds(body.removeFromTop(18));
                 body.removeFromTop(2);
-                auto targetRow = body.removeFromTop(27);
-                borrowingTargetRootCombo.setBounds(targetRow.removeFromLeft(54));
-                targetRow.removeFromLeft(6);
-                borrowingScaleCombo.setBounds(targetRow);
+                layoutMode(borrowingTargetRootCombo, borrowingScaleCombo);
                 body.removeFromTop(10);
                 const bool showDegree = appState.modeBorrowingStyle == 0;
                 borrowingDegreeCombo.setVisible(showDegree);
@@ -3694,13 +3898,15 @@ void InspectorComponent::resized()
                     body.removeFromTop(8);
                 }
                 body.removeFromTop(8);
-                txtBorrowingPreview.setBounds(body.removeFromTop(90));
+                txtBorrowingPreview.setBounds(body.removeFromTop(borrowingPreviewHeight));
+                if (longPreview) longPreview->view.setBounds(txtBorrowingPreview.getBounds());
                 body.removeFromTop(8);
                 btnApplyBorrowing.setBounds(body.removeFromTop(30));
                 area.removeFromTop(moduleGap);
             }
         }
     }
+    refreshVisiblePreviews();
 }
 
 void InspectorComponent::updateMarkerPropertyFields()
@@ -3740,12 +3946,13 @@ void InspectorComponent::updateMarkerPropertyFields()
         else if (c == juce::Colours::grey) colorId = 8;
         markerColorCombo.setSelectedId(colorId, juce::dontSendNotification);
 
-        txtMarkerName.setEnabled(true);
-        txtMarkerStart.setEnabled(true);
-        txtMarkerLength.setEnabled(true);
-        markerColorCombo.setEnabled(true);
+        const bool editable = !trk->isLocked();
+        txtMarkerName.setEnabled(editable);
+        txtMarkerStart.setEnabled(editable);
+        txtMarkerLength.setEnabled(editable);
+        markerColorCombo.setEnabled(editable);
         btnJumpToMarker.setEnabled(true);
-        btnDeleteMarker.setEnabled(true);
+        btnDeleteMarker.setEnabled(editable);
     }
     else
     {
@@ -3767,6 +3974,7 @@ void InspectorComponent::updateMarkerTrackControls()
     auto* trk = trackModel.getTrackById(activeTrkId);
     if (!trk || trk->getType() != TrackType::Marker) return;
 
+    btnAddMarkerAtPlayhead.setEnabled(!trk->isLocked());
     const auto& markers = trk->getMarkers();
     if (selectedMarkerIndex == -1 && !markers.empty())
     {
@@ -3795,6 +4003,13 @@ void InspectorComponent::updateMarkerTrackControls()
 
 void InspectorComponent::updateTrackContext()
 {
+    const auto* chordTrack = trackModel.getChordTrack();
+    btnCustomScale.setEnabled(canWriteModeTrack());
+    btnSecondaryDominant.setEnabled(trackModel.canEditActiveClip());
+    btnExtractChordsFromMidi.setEnabled(chordTrack && !chordTrack->isLocked());
+    btnAnalyzeAndPopulateModes.setEnabled(trackModel.getModeTrack() && canWriteModeTrack());
+    btnApplyCurrentMode.setEnabled(canWriteModeTrack() && keyRootCombo.getSelectedId() > 0
+                                   && scaleTypeCombo.getSelectedId() > 0);
     updateChannelStrip();
     updateVstSelection();
     updateVstInfo();
@@ -3835,6 +4050,7 @@ void InspectorComponent::updateTrackContext()
         summary << tr("Total Clips") << ": " << totalClips << "  |  "
                 << tr("Total Notes") << ": " << totalNotes;
         lblFolderTrackSummary.setText(summary, juce::dontSendNotification);
+        txtFolderNotes.setReadOnly(activeTrack->isLocked());
         txtFolderNotes.setText(activeTrack->getFolderNotes(), false);
     }
     resized();
@@ -3843,28 +4059,7 @@ void InspectorComponent::updateTrackContext()
 
 void InspectorComponent::extractChordsFromMidiTrack()
 {
-    // Find the first instrument track with notes, or active clip
-    Track* targetInstTrack = nullptr;
-    for (auto& t : trackModel.getTracks())
-    {
-        if (t->getType() == TrackType::Instrument && !t->getClips().empty())
-        {
-            targetInstTrack = t.get();
-            break;
-        }
-    }
-
-    // Also look for Chord track
-    Track* chordTrack = nullptr;
-    for (auto& t : trackModel.getTracks())
-    {
-        if (t->getType() == TrackType::Chord)
-        {
-            chordTrack = t.get();
-            break;
-        }
-    }
-
+    auto* chordTrack = trackModel.getChordTrack();
     if (chordTrack == nullptr)
     {
         juce::AlertWindow::showMessageBoxAsync(
@@ -3876,25 +4071,7 @@ void InspectorComponent::extractChordsFromMidiTrack()
     if (chordTrack->isLocked())
         return;
 
-    // Collect all notes from target instrument track clips or from midiModel
-    std::vector<NoteEvent> allNotes;
-    if (targetInstTrack != nullptr)
-    {
-        for (const auto& clip : targetInstTrack->getClips())
-        {
-            for (const auto& n : clip.notes)
-            {
-                NoteEvent shifted = n;
-                shifted.startBeat += clip.startBeat;
-                allNotes.push_back(shifted);
-            }
-        }
-    }
-    else
-    {
-        allNotes = midiModel.getNotes();
-    }
-
+    const auto allNotes = TrackAnalysis::collectNotes(midiModel, trackModel);
     if (allNotes.empty())
     {
         juce::AlertWindow::showMessageBoxAsync(
@@ -3904,100 +4081,56 @@ void InspectorComponent::extractChordsFromMidiTrack()
         return;
     }
 
-    // Find min and max beats
-    double minBeat = 1e9, maxBeat = 0;
-    for (const auto& n : allNotes)
+    const auto plan = TrackAnalysis::extractChords(allNotes, midiModel, trackModel, *chordTrack);
+    if (plan.written > 0)
     {
-        minBeat = std::min(minBeat, n.startBeat);
-        maxBeat = std::max(maxBeat, n.startBeat + n.lengthBeats);
+        if (!UndoActionHelper::performAtomic(&undoManager,
+                new ModifyChordsUndoAction(trackModel, chordTrack->getId(), chordTrack->getChords(),
+                                          plan.after, "Extract Chords from MIDI"),
+                "Extract Chords from MIDI"))
+            return;
     }
 
-    int startBar = (int)std::floor(minBeat / 4.0);
-    int endBar = (int)std::ceil(maxBeat / 4.0);
-    if (endBar <= startBar) endBar = startBar + 1;
-
-    const auto beforeChords = chordTrack->getChords();
-    int64_t nextChordId = juce::Time::currentTimeMillis();
-    for (const auto& existing : beforeChords)
-        nextChordId = std::max(nextChordId, existing.id + 1);
-
-    std::vector<ChordEvent> newChords;
-    for (int bar = startBar; bar < endBar; ++bar)
+    auto message = plan.rangeTooLong ? tr("The MIDI span is too long to analyze safely.")
+        : plan.written == 0 ? tr("Could not reliably identify chords from notes.")
+        : tr("Chords written") + " " + juce::String(plan.written) + "   "
+            + tr("Existing events replaced") + " " + juce::String(plan.replaced);
+    if (!plan.skippedBars.empty())
     {
-        double barStart = bar * 4.0;
-        double barEnd = barStart + 4.0;
-
-        std::vector<NoteEvent> barNotes;
-        for (const auto& n : allNotes)
+        juce::StringArray numbers;
+        for (int index : plan.skippedBars)
         {
-            if (n.startBeat < barEnd && (n.startBeat + n.lengthBeats) > barStart)
-            {
-                barNotes.push_back(n);
-            }
+            if (numbers.size() == 12) { numbers.add("..."); break; }
+            numbers.add(juce::String(index + trackModel.getBarNumberOffset()));
         }
-
-        if (!barNotes.empty())
-        {
-            // Chord-track extraction still expects one local harmony per bar;
-            // the inspector's selection analysis intentionally has no time gate.
-            const auto groups = ChordClassifier::identifyChordGroups(barNotes, 4.0,
-                [this](double beat) {
-                    const auto layout = midiModel.getEffectiveLayoutAtBeat(beat, &trackModel);
-                    return ChordAnalysisContext { layout.tonicPc, layout.scaleName,
-                                                  layout.tonicName };
-                });
-            if (groups.size() == 1 && groups.front().chord.confidence >= 0.5)
-            {
-                ChordEvent ce;
-                ce.id = nextChordId++;
-                ce.startBeat = barStart;
-                ce.lengthBeats = 4.0;
-                ce.root = groups.front().chord.rootPitchClass;
-                ce.chordName = groups.front().chord.fullName;
-                ce.romanNumeral = groups.front().chord.romanNumeral;
-                newChords.push_back(ce);
-            }
-        }
+        message << "\n" << tr("Bars left unchanged") << " " << (int)plan.skippedBars.size()
+                << " (" << numbers.joinIntoString(", ") << ")\n"
+                << tr("Requires one clear chord per bar and no crossing events.");
     }
-
-    if (newChords.empty())
-    {
-        juce::AlertWindow::showMessageBoxAsync(
-            juce::AlertWindow::InfoIcon,
-            tr("Extract Chords"),
-            tr("Could not reliably identify chords from notes."));
-        return;
-    }
-
-    // Apply to Chord Track with full Undo support
-    UndoActionHelper::performAtomic(&undoManager,
-        new ModifyChordsUndoAction(trackModel, chordTrack->getId(), beforeChords, newChords, "Extract Chords from MIDI"),
-        "Extract Chords from MIDI");
-
-    juce::AlertWindow::showMessageBoxAsync(
-        juce::AlertWindow::InfoIcon,
-        tr("Extract Chords"),
-        juce::String((int)newChords.size()) + " " + tr("chord events extracted to Chord track!"));
+    juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::InfoIcon, tr("Extract Chords"), message);
 }
 
 class CustomScaleDialog : public juce::Component
 {
 public:
-    CustomScaleDialog(std::function<void(const juce::String&)> onSave)
-        : onSaveCallback(std::move(onSave))
+    CustomScaleDialog(std::function<bool()> canSave, std::function<void(const juce::String&)> onSave)
+        : canSaveCallback(std::move(canSave)), onSaveCallback(std::move(onSave))
     {
+        const bool chinese = Localization::getInstance().getLanguage() == Language::SimplifiedChinese;
         addAndMakeVisible(lblName);
-        lblName.setText(juce::String::fromUTF8((const char*)u8"音阶名称 (Scale Name):"), juce::dontSendNotification);
-        lblName.setFont(CubaseTheme::getFont(12.0f, true));
+        lblName.setText(chinese ? juce::String::fromUTF8(u8"音阶名称") : juce::String("Scale name"),
+                        juce::dontSendNotification);
+        lblName.setFont(CubaseTheme::getFont(13.0f, true));
         lblName.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
 
         addAndMakeVisible(txtName);
+        txtName.setFont(CubaseTheme::getFont(13.0f));
         txtName.setText("My Custom Scale");
-        txtName.setFont(CubaseTheme::getFont(12.0f));
 
         addAndMakeVisible(lblMatrix);
-        lblMatrix.setText(juce::String::fromUTF8((const char*)u8"12半音音阶矩阵 (12-TET Matrix):"), juce::dontSendNotification);
-        lblMatrix.setFont(CubaseTheme::getFont(11.5f, true));
+        lblMatrix.setText(chinese ? juce::String::fromUTF8(u8"12 半音音阶矩阵") : juce::String("12-TET scale matrix"),
+                          juce::dontSendNotification);
+        lblMatrix.setFont(CubaseTheme::getFont(13.0f, true));
         lblMatrix.setColour(juce::Label::textColourId, CubaseTheme::accentOrange());
 
         static const char* intervalLabels[12] = {
@@ -4009,6 +4142,8 @@ public:
         for (int i = 0; i < 12; ++i)
         {
             auto btn = std::make_unique<juce::ToggleButton>(intervalLabels[i]);
+            if (chinese && i == 0) btn->setButtonText(juce::String::fromUTF8(u8"1 (根音)"));
+            if (chinese && i == 6) btn->setButtonText(juce::String::fromUTF8(u8"b5 (三全音)"));
             btn->setColour(juce::ToggleButton::textColourId, CubaseTheme::textPrimary());
             btn->setColour(juce::ToggleButton::tickColourId, CubaseTheme::accentCyan());
             if (i == 0 || i == 2 || i == 4 || i == 5 || i == 7 || i == 9 || i == 11) // default Major
@@ -4031,27 +4166,27 @@ public:
             addAndMakeVisible(btn);
         };
 
-        setupPreset(btnPresetMajor, juce::String::fromUTF8((const char*)u8"大调"), { 0, 2, 4, 5, 7, 9, 11 });
-        setupPreset(btnPresetMinor, juce::String::fromUTF8((const char*)u8"小调"), { 0, 2, 3, 5, 7, 8, 10 });
-        setupPreset(btnPresetPentatonic, juce::String::fromUTF8((const char*)u8"五声"), { 0, 2, 4, 7, 9 });
-        setupPreset(btnPresetBlues, juce::String::fromUTF8((const char*)u8"布鲁斯"), { 0, 3, 5, 6, 7, 10 });
-        setupPreset(btnPresetClear, juce::String::fromUTF8((const char*)u8"清空"), { 0 });
+        setupPreset(btnPresetMajor, chinese ? juce::String::fromUTF8(u8"大调") : juce::String("Major"), { 0, 2, 4, 5, 7, 9, 11 });
+        setupPreset(btnPresetMinor, chinese ? juce::String::fromUTF8(u8"小调") : juce::String("Minor"), { 0, 2, 3, 5, 7, 8, 10 });
+        setupPreset(btnPresetPentatonic, chinese ? juce::String::fromUTF8(u8"五声") : juce::String("Pentatonic"), { 0, 2, 4, 7, 9 });
+        setupPreset(btnPresetBlues, chinese ? juce::String::fromUTF8(u8"布鲁斯") : juce::String("Blues"), { 0, 3, 5, 6, 7, 10 });
+        setupPreset(btnPresetClear, chinese ? juce::String::fromUTF8(u8"清空") : juce::String("Clear"), { 0 });
 
-        btnSave.setButtonText(juce::String::fromUTF8((const char*)u8"保存并应用"));
+        btnSave.setButtonText(chinese ? juce::String::fromUTF8(u8"保存并应用") : juce::String("Save and Apply"));
         btnSave.setColour(juce::TextButton::buttonColourId, CubaseTheme::accentCyan().withAlpha(0.7f));
         btnSave.onClick = [this]() {
             saveAndClose();
         };
         addAndMakeVisible(btnSave);
 
-        btnCancel.setButtonText(juce::String::fromUTF8((const char*)u8"取消"));
+        btnCancel.setButtonText(chinese ? juce::String::fromUTF8(u8"取消") : juce::String("Cancel"));
         btnCancel.onClick = [this]() {
             if (auto* dw = findParentComponentOfClass<juce::DialogWindow>())
                 dw->exitModalState(0);
         };
         addAndMakeVisible(btnCancel);
 
-        setSize(380, 320);
+        setSize(416, 302);
     }
 
     void paint(juce::Graphics& g) override
@@ -4064,20 +4199,21 @@ public:
     void resized() override
     {
         auto area = getLocalBounds().reduced(16);
-        auto nameRow = area.removeFromTop(24);
-        lblName.setBounds(nameRow.removeFromLeft(120));
+        auto nameRow = area.removeFromTop(28);
+        lblName.setBounds(nameRow.removeFromLeft(82));
+        nameRow.removeFromLeft(6);
         txtName.setBounds(nameRow);
         area.removeFromTop(12);
 
-        lblMatrix.setBounds(area.removeFromTop(20));
+        lblMatrix.setBounds(area.removeFromTop(22));
         area.removeFromTop(6);
 
         // 12 semitones in 3 columns x 4 rows
-        auto gridArea = area.removeFromTop(110);
+        auto gridArea = area.removeFromTop(4 * 28);
         int colW = gridArea.getWidth() / 3;
         for (int row = 0; row < 4; ++row)
         {
-            auto rowArea = gridArea.removeFromTop(26);
+            auto rowArea = gridArea.removeFromTop(28);
             for (int col = 0; col < 3; ++col)
             {
                 int idx = row * 3 + col;
@@ -4088,17 +4224,16 @@ public:
         area.removeFromTop(8);
 
         // Presets row
-        auto presetRow = area.removeFromTop(24);
+        auto presetRow = area.removeFromTop(28);
         int pw = presetRow.getWidth() / 5;
         btnPresetMajor.setBounds(presetRow.removeFromLeft(pw).reduced(2, 0));
         btnPresetMinor.setBounds(presetRow.removeFromLeft(pw).reduced(2, 0));
         btnPresetPentatonic.setBounds(presetRow.removeFromLeft(pw).reduced(2, 0));
         btnPresetBlues.setBounds(presetRow.removeFromLeft(pw).reduced(2, 0));
         btnPresetClear.setBounds(presetRow.reduced(2, 0));
-        area.removeFromTop(14);
 
         // Save & Cancel buttons
-        auto btnRow = area.removeFromBottom(28);
+        auto btnRow = area.removeFromBottom(30);
         btnCancel.setBounds(btnRow.removeFromRight(80));
         btnRow.removeFromRight(10);
         btnSave.setBounds(btnRow);
@@ -4126,7 +4261,17 @@ private:
             }
         }
 
-        ScaleDefinitions::registerCustomScale(name, intervals, degrees);
+        if (!canSaveCallback())
+        {
+            if (auto* dw = findParentComponentOfClass<juce::DialogWindow>()) dw->exitModalState(0);
+            return;
+        }
+        if (!ScaleDefinitions::registerCustomScale(name, intervals, degrees))
+        {
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                tr("Custom scale"), tr("Choose a unique scale name up to 128 characters."));
+            return;
+        }
 
         if (onSaveCallback)
             onSaveCallback(name);
@@ -4135,6 +4280,7 @@ private:
             dw->exitModalState(1);
     }
 
+    std::function<bool()> canSaveCallback;
     std::function<void(const juce::String&)> onSaveCallback;
     juce::Label lblName;
     juce::TextEditor txtName;
@@ -4154,10 +4300,14 @@ private:
 void InspectorComponent::openCustomScaleDialog()
 {
     juce::Component::SafePointer<InspectorComponent> safeThis(this);
-    auto* dialog = new CustomScaleDialog([safeThis](const juce::String& newScaleName) {
+    if (!canWriteModeTrack()) return;
+    auto* dialog = new CustomScaleDialog([safeThis, opened = trackModel.getProjectGeneration()] {
+        const auto* owner = safeThis.getComponent();
+        return owner && owner->trackModel.getProjectGeneration() == opened && owner->canWriteModeTrack();
+    }, [safeThis](const juce::String& newScaleName) {
         auto* owner = safeThis.getComponent();
         if (owner == nullptr) return;
-        owner->scaleTypeCombo.clear();
+        owner->scaleTypeCombo.clear(juce::dontSendNotification);
         int scaleIdx = 1;
         int targetId = 1;
         const auto& scales = ScaleDefinitions::getAllScales();
@@ -4173,7 +4323,8 @@ void InspectorComponent::openCustomScaleDialog()
     });
 
     juce::DialogWindow::LaunchOptions opt;
-    opt.dialogTitle = juce::String::fromUTF8((const char*)u8"自定义12半音音阶设计器");
+    opt.dialogTitle = Localization::getInstance().getLanguage() == Language::SimplifiedChinese
+        ? juce::String::fromUTF8(u8"自定义音阶") : juce::String("Custom Scale");
     opt.content.setOwned(dialog);
     opt.dialogBackgroundColour = CubaseTheme::bgPanel();
     opt.escapeKeyTriggersCloseButton = true;

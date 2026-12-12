@@ -12,6 +12,7 @@ TransportBar::TransportBar(MidiModel& model, AudioEngine& engine, TrackModel* tm
 {
     midiModel.addListener(this);
     audioEngine.addPlayheadListener(this);
+    if (trackModel != nullptr) trackModel->addListener(this);
 
     // Transport buttons
     btnRewind.onClick = [this]() { audioEngine.stop(); };
@@ -67,9 +68,7 @@ TransportBar::TransportBar(MidiModel& model, AudioEngine& engine, TrackModel* tm
     lblBpm.setJustificationType(juce::Justification::centred);
     lblBpm.setEditable(true);
     lblBpm.onTextChange = [this]() {
-        double newBpm = lblBpm.getText().getDoubleValue();
-        if (newBpm >= 20.0 && newBpm <= 400.0)
-            midiModel.setBpm(newBpm);
+        setTempo(lblBpm.getText().getDoubleValue());
     };
     lblBpm.addMouseListener(this, false);
     addAndMakeVisible(lblBpm);
@@ -87,7 +86,7 @@ TransportBar::TransportBar(MidiModel& model, AudioEngine& engine, TrackModel* tm
     CubaseTheme::addThemeListener(this);
     themeChanged();
     languageChanged();
-    updateTimecodeStrings(0.0);
+    projectSettingsChanged();
     refreshMetronomeState();
 }
 
@@ -125,16 +124,11 @@ void TransportBar::showTimeSigPopup()
         else if (res == 6) { num = 7; den = 8; }
         else return;
 
-        midiModel.setTimeSignature(num, den);
-
         if (trackModel != nullptr)
-        {
-            trackModel->setDefaultTimeSignature(num, den);
-            trackModel->triggerTimeSignaturesChanged();
-            trackModel->triggerTracksChanged();
-        }
-
-        lblTimeSig.setText(juce::String(num) + "/" + juce::String(den), juce::dontSendNotification);
+            trackModel->setTransportMeter(midiModel, audioEngine.getPlayheadBeat(), num, den);
+        else
+            midiModel.setTimeSignature(num, den);
+        projectSettingsChanged();
         repaint();
     });
 }
@@ -143,6 +137,7 @@ TransportBar::~TransportBar()
 {
     CubaseTheme::removeThemeListener(this);
     Localization::getInstance().removeListener(this);
+    if (trackModel != nullptr) trackModel->removeListener(this);
     audioEngine.removePlayheadListener(this);
     midiModel.removeListener(this);
 }
@@ -188,23 +183,26 @@ void TransportBar::updateTimecodeStrings(double beat)
 {
     int offset = trackModel ? trackModel->getBarNumberOffset() : 0;
     int bar = 1;
-    int subBeat = 1;
+    double positionInBar = 0.0;
+    int denominator = std::max(1, midiModel.getTimeSigDenominator());
     if (trackModel != nullptr)
     {
-        auto span = trackModel->getBarAtBeat(beat);
+        const auto span = trackModel->getBarAtBeat(beat);
         bar = span.barIndex + offset;
-        double beatInBar = std::max(0.0, beat - span.startBeat);
-        subBeat = (int)beatInBar + 1;
+        positionInBar = std::max(0.0, beat - span.startBeat);
+        denominator = span.denominator;
     }
     else
     {
-        int beatsPerBar = std::max(1, midiModel.getTimeSigNumerator());
-        bar = (int)(beat / beatsPerBar) + 1 + offset;
-        subBeat = (int)std::fmod(beat, beatsPerBar) + 1;
+        const double length = std::max(1, midiModel.getTimeSigNumerator()) * 4.0 / denominator;
+        bar = (int)(beat / length) + 1 + offset;
+        positionInBar = std::fmod(beat, length);
     }
-    double fracBeat = std::fmod(beat, 1.0);
-    int sixteenth = (int)(fracBeat * 4.0) + 1;
-    int tick = (int)(std::fmod(fracBeat * 4.0, 1.0) * 240.0);
+    const double unit = 4.0 / denominator;
+    const int subBeat = (int)std::floor(positionInBar / unit + 1.0e-8) + 1;
+    const double withinBeat = std::max(0.0, positionInBar - (subBeat - 1) * unit);
+    const int sixteenth = (int)(withinBeat * 4.0) + 1;
+    const int tick = (int)(std::fmod(withinBeat * 4.0, 1.0) * 240.0);
 
     char buf1[64];
     std::snprintf(buf1, sizeof(buf1), "%03d . %02d . %02d . %03d", bar, subBeat, sixteenth, tick);
@@ -226,6 +224,7 @@ void TransportBar::updateTimecodeStrings(double beat)
 
 void TransportBar::playheadMoved(double beatPosition)
 {
+    refreshTimingLabels(lblBpm, lblTimeSig, midiModel, trackModel, beatPosition);
     updateTimecodeStrings(beatPosition);
     repaint();
 }
@@ -236,10 +235,46 @@ void TransportBar::playbackStateChanged(bool isPlaying)
     repaint();
 }
 
+double TransportBar::currentTempo() const
+{
+    return trackModel ? trackModel->getTempoAtBeat(audioEngine.getPlayheadBeat(), midiModel.getBpm())
+                      : midiModel.getBpm();
+}
+
+void TransportBar::setTempo(double bpm)
+{
+    if (trackModel != nullptr)
+        trackModel->setTransportTempo(midiModel, audioEngine.getPlayheadBeat(), bpm);
+    else
+        midiModel.setBpm(bpm);
+    projectSettingsChanged();
+}
+
+void TransportBar::refreshTimingLabels(juce::Label& tempo, juce::Label& meter, const MidiModel& model,
+                                        const TrackModel* tracks, double beat)
+{
+    const auto bpm = tracks ? tracks->getTempoAtBeat(beat, model.getBpm()) : model.getBpm();
+    const auto bar = tracks ? tracks->getBarAtBeat(beat) : BarSpan{};
+    const auto num = tracks ? bar.numerator : model.getTimeSigNumerator();
+    const auto den = tracks ? bar.denominator : model.getTimeSigDenominator();
+    const bool editable = tracks == nullptr || tracks->canEditTempoAt(beat);
+    if (!tempo.isBeingEdited())
+    {
+        tempo.setEnabled(editable);
+        tempo.setText(juce::String(bpm, 1) + " BPM", juce::dontSendNotification);
+    }
+    meter.setEnabled(!tracks || !tracks->getTimeSignatureTrack() || !tracks->getTimeSignatureTrack()->isLocked());
+    meter.setText(juce::String(num) + "/" + juce::String(den), juce::dontSendNotification);
+    tempo.setTooltip(editable ? tr("Edit the tempo segment at the playhead")
+                              : tr("Tempo track locked or inside a ramp. Edit an unlocked tempo point."));
+    meter.setTooltip(tr("Edit the meter segment at the playhead"));
+}
+
 void TransportBar::projectSettingsChanged()
 {
-    lblBpm.setText(juce::String(midiModel.getBpm(), 1) + " BPM", juce::dontSendNotification);
-    lblTimeSig.setText(juce::String(midiModel.getTimeSigNumerator()) + "/" + juce::String(midiModel.getTimeSigDenominator()), juce::dontSendNotification);
+    const auto beat = audioEngine.getPlayheadBeat();
+    refreshTimingLabels(lblBpm, lblTimeSig, midiModel, trackModel, beat);
+    updateTimecodeStrings(beat);
     btnLoop.setToggleState(midiModel.isLoopEnabled(), juce::dontSendNotification);
     repaint();
 }
@@ -298,7 +333,7 @@ void TransportBar::mouseDown(const juce::MouseEvent& e)
 {
     if (e.eventComponent == &lblBpm || lblBpm.getBounds().contains(e.getPosition()))
     {
-        dragStartBpm = midiModel.getBpm();
+        dragStartBpm = currentTempo();
     }
     else if (e.eventComponent == &lblTimeSig || lblTimeSig.getBounds().contains(e.getPosition()))
     {
@@ -312,10 +347,10 @@ void TransportBar::mouseDrag(const juce::MouseEvent& e)
     {
         // Dragging vertically adjusts BPM relative to mouseDown start BPM
         double delta = -e.getDistanceFromDragStartY() * 0.1;
-        double current = midiModel.getBpm();
+        double current = currentTempo();
         double newBpm = std::clamp(std::round(dragStartBpm + delta), 20.0, 400.0);
         if (std::abs(newBpm - current) >= 1.0)
-            midiModel.setBpm(newBpm);
+            setTempo(newBpm);
     }
 }
 
@@ -324,8 +359,8 @@ void TransportBar::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWh
     if (e.eventComponent == &lblBpm || lblBpm.getBounds().contains(e.getPosition()))
     {
         double delta = (wheel.deltaY > 0 ? 1.0 : -1.0);
-        double newBpm = std::clamp(midiModel.getBpm() + delta, 20.0, 400.0);
-        midiModel.setBpm(newBpm);
+        double newBpm = std::clamp(currentTempo() + delta, 20.0, 400.0);
+        setTempo(newBpm);
     }
 }
 

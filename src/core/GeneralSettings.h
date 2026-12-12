@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AppPaths.h"
 #include <juce_core/juce_core.h>
 #include "PluginPersistence.h"
 
@@ -162,8 +163,7 @@ public:
 
 private:
     friend int runVstSelfTests(const juce::String&);
-    juce::File configDirectory = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-        .getChildFile("HarmonizerStudio");
+    juce::File configDirectory = AppPaths::dataDirectory();
 
     GeneralSettings()
     {

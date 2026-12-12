@@ -22,11 +22,18 @@ static juce::String localizedUiText(const char* english, const char8_t* chinese)
     return localizedUiText(english, reinterpret_cast<const char*>(chinese));
 }
 
+static void setEditorButtonText(juce::TextButton& ok, juce::TextButton& cancel)
+{
+    ok.setButtonText(localizedUiText("OK", u8"确定"));
+    cancel.setButtonText(localizedUiText("Cancel", u8"取消"));
+}
+
 //==============================================================================
 // 1. ChordEditorDialog
 //==============================================================================
-ChordEditorDialog::ChordEditorDialog(const ChordEvent& initialChord, std::function<void(const juce::String&, const juce::String&)> onConfirm)
-    : confirmCallback(std::move(onConfirm))
+ChordEditorDialog::ChordEditorDialog(const ChordEvent& initialChord, Confirm onConfirm, const KeyLayout& context)
+    : confirmCallback(std::move(onConfirm)), tonicPc(context.tonicPc),
+      scaleName(context.scaleName.isEmpty() ? juce::String("Ionian (Natural Major)") : context.scaleName)
 {
     lblPreview.setFont(juce::FontOptions(22.0f).withStyle("bold"));
     lblPreview.setColour(juce::Label::textColourId, CubaseTheme::accentOrange());
@@ -34,84 +41,54 @@ ChordEditorDialog::ChordEditorDialog(const ChordEvent& initialChord, std::functi
     addAndMakeVisible(lblPreview);
 
     static const char* roots[] = { "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B" };
+    const auto symbol = initialChord.chordName.trim();
+    int rootLength = 0;
+    const int parsedRoot = ScaleDefinitions::readPitchClass(symbol, &rootLength);
+    const int rootPc = parsedRoot >= 0 ? parsedRoot : std::clamp(initialChord.root, 0, 11);
     for (int i = 0; i < 12; ++i)
-        rootCombo.addItem(roots[i], i + 1);
+        rootCombo.addItem(i == parsedRoot ? symbol.substring(0, rootLength) : juce::String(roots[i]), i + 1);
+    rootCombo.setSelectedId(rootPc + 1, juce::dontSendNotification);
+
+    // Only the last slash followed by a real bass or inversion is a separator.
+    // The slash in a 6/9 quality and the parentheses in m(maj7) belong to it.
+    auto suffix = symbol.substring(rootLength).trim();
+    const auto slash = suffix.lastIndexOfChar('/');
+    const auto bass = slash >= 0 ? suffix.substring(slash + 1).trim() : juce::String();
+    const int bassPc = ScaleDefinitions::readPitchClass(bass);
+    const juce::String inversions[] = { localizedUiText("Root position", u8"原位"), "/3rd", "/5th", "/7th", "/9th" };
+    int bassId = bassPc >= 0 ? bassPc + 6 : 1;
+    for (int i = 0; i < 5; ++i)
+    {
+        bassInversionCombo.addItem(inversions[i], i + 1);
+        if (i > 0 && "/" + bass == inversions[i]) bassId = i + 1;
+    }
+    for (int i = 0; i < 12; ++i)
+        bassInversionCombo.addItem("/" + (i == bassPc ? bass : juce::String(roots[i])), i + 6);
+    bassInversionCombo.setSelectedId(bassId, juce::dontSendNotification);
+    if (bassId > 1) suffix = suffix.substring(0, slash).trim();
 
     const auto& qualities = ChordClassifier::getSupportedQualities();
-    for (size_t i = 0; i < qualities.size(); ++i)
-        qualityCombo.addItem(qualities[i].displayName, (int)i + 1);
-
-    static const char* basses[] = {
-        "Root (No Inversion)", "/3rd", "/5th", "/7th", "/9th",
-        "/C", "/C#", "/D", "/Eb", "/E", "/F", "/F#", "/G", "/Ab", "/A", "/Bb", "/B"
-    };
-    for (int i = 0; i < 17; ++i)
-        bassInversionCombo.addItem(basses[i], i + 1);
-
-    rootCombo.setSelectedId(1);
-    int matchedRootLen = 0;
-    for (int i = 0; i < 12; ++i)
-    {
-        const int rLen = (int)std::strlen(roots[i]);
-        if (initialChord.chordName.startsWith(roots[i]) && rLen > matchedRootLen)
-        {
-            rootCombo.setSelectedId(i + 1);
-            matchedRootLen = rLen;
-        }
-    }
-
-    const juce::String remainderAfterRoot = initialChord.chordName.substring(matchedRootLen)
-        .upToFirstOccurrenceOf("/", false, false)
-        .upToFirstOccurrenceOf("(", false, false)
-        .trim();
-    qualityCombo.setSelectedId(1);
-    int matchedQualityLen = -1;
+    int qualityId = 1, matched = 0;
     for (size_t i = 0; i < qualities.size(); ++i)
     {
-        const auto& qid = qualities[i].id;
-        if (qid == "Maj" && remainderAfterRoot.isEmpty())
+        const auto& quality = qualities[i];
+        const bool matches = suffix.startsWith(quality.id);
+        if (quality.recognitionOnly && !matches) continue;
+        qualityCombo.addItem(quality.displayName, (int)i + 1);
+        if (matches && quality.id.length() > matched)
         {
-            if (matchedQualityLen < 0)
-            {
-                qualityCombo.setSelectedId((int)i + 1);
-                matchedQualityLen = 0;
-            }
-        }
-        else if (remainderAfterRoot.startsWith(qid) && qid.length() > matchedQualityLen)
-        {
-            qualityCombo.setSelectedId((int)i + 1);
-            matchedQualityLen = qid.length();
+            qualityId = (int)i + 1;
+            matched = quality.id.length();
         }
     }
-
-    bassInversionCombo.setSelectedId(1);
-    if (initialChord.chordName.contains("/"))
-    {
-        juce::String slashPart = "/" + initialChord.chordName.fromLastOccurrenceOf("/", false, false);
-        for (int i = 0; i < 17; ++i)
-        {
-            if (juce::String(basses[i]) == slashPart)
-            {
-                bassInversionCombo.setSelectedId(i + 1);
-                break;
-            }
-        }
-    }
-
-    // Parse existing tension notes in name
-    if (initialChord.chordName.contains("b9")) btnTension_b9.setToggleState(true, juce::dontSendNotification);
-    if (initialChord.chordName.contains("#9")) btnTension_sharp9.setToggleState(true, juce::dontSendNotification);
-    if (initialChord.chordName.contains("9") && !initialChord.chordName.contains("b9") && !initialChord.chordName.contains("#9"))
-        btnTension_9.setToggleState(true, juce::dontSendNotification);
-    if (initialChord.chordName.contains("#11")) btnTension_sharp11.setToggleState(true, juce::dontSendNotification);
-    if (initialChord.chordName.contains("11") && !initialChord.chordName.contains("#11"))
-        btnTension_11.setToggleState(true, juce::dontSendNotification);
-    if (initialChord.chordName.contains("b13")) btnTension_b13.setToggleState(true, juce::dontSendNotification);
-    if (initialChord.chordName.contains("13") && !initialChord.chordName.contains("b13"))
-        btnTension_13.setToggleState(true, juce::dontSendNotification);
-    if (initialChord.chordName.contains("alt")) btnTension_alt.setToggleState(true, juce::dontSendNotification);
-
-    romanEditor.setText(initialChord.romanNumeral.isNotEmpty() ? initialChord.romanNumeral : "I");
+    qualityCombo.setSelectedId(qualityId, juce::dontSendNotification);
+    // Parse only additional tensions. Counting digits in the formula itself
+    // would turn e.g. maj9 into maj9(9) on the first edit.
+    const auto extra = suffix.substring(matched).removeCharacters("() ");
+    const auto tensions = juce::StringArray::fromTokens(extra, ",", "");
+    for (auto* button : { &btnTension_b9, &btnTension_9, &btnTension_sharp9, &btnTension_11,
+                          &btnTension_sharp11, &btnTension_b13, &btnTension_13, &btnTension_alt })
+        button->setToggleState(tensions.contains(button->getButtonText()), juce::dontSendNotification);
 
     addAndMakeVisible(rootCombo);
     addAndMakeVisible(qualityCombo);
@@ -137,6 +114,7 @@ ChordEditorDialog::ChordEditorDialog(const ChordEvent& initialChord, std::functi
     qualityCombo.onChange = onChange;
     bassInversionCombo.onChange = onChange;
 
+    setEditorButtonText(btnOk, btnCancel);
     addAndMakeVisible(btnOk);
     addAndMakeVisible(btnCancel);
 
@@ -155,9 +133,10 @@ ChordEditorDialog::ChordEditorDialog(const ChordEvent& initialChord, std::functi
             w->exitModalState(0);
     };
 
-    updatePreview();
-    if (initialChord.romanNumeral.isNotEmpty())
-        romanEditor.setText(initialChord.romanNumeral, juce::dontSendNotification);
+    // Loading is not an edit. Retain handwritten spelling and analysis even
+    // for a symbol outside the subset exposed by these controls.
+    lblPreview.setText(initialChord.chordName, juce::dontSendNotification);
+    romanEditor.setText(initialChord.romanNumeral, false);
     setSize(440, 320);
 }
 
@@ -192,14 +171,9 @@ void ChordEditorDialog::updatePreview()
     lblPreview.setText(fullChord, juce::dontSendNotification);
 
     int rootPc = rootCombo.getSelectedId() - 1;
-    int bassPc = rootPc;
-    if (bass.isNotEmpty())
-    {
-        static const char* noteNames[] = { "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B" };
-        for (int i = 0; i < 12; ++i)
-            if (bass == noteNames[i]) { bassPc = i; break; }
-    }
-    juce::String roman = ChordClassifier::computeRomanNumeral(rootPc, bassPc, qId, 0, "Ionian (Natural Major)");
+    const auto bassId = bassInversionCombo.getSelectedId();
+    const int bassPc = bassId >= 6 ? bassId - 6 : rootPc;
+    const auto roman = ChordClassifier::computeRomanNumeral(rootPc, bassPc, qId, tonicPc, scaleName);
     romanEditor.setText(roman, juce::dontSendNotification);
 }
 
@@ -209,46 +183,41 @@ void ChordEditorDialog::paint(juce::Graphics& g)
 
     g.setColour(CubaseTheme::textSecondary());
     g.setFont(CubaseTheme::getFont(12.0f));
-    g.drawText(juce::String::fromUTF8(u8"Root (根音):"), 20, 68, 90, 24, juce::Justification::centredLeft);
-    g.drawText(juce::String::fromUTF8(u8"Quality (性质):"), 220, 68, 90, 24, juce::Justification::centredLeft);
-
-    g.drawText(juce::String::fromUTF8(u8"Tensions (多选附加音):"), 20, 108, 140, 24, juce::Justification::centredLeft);
-
-    g.drawText(juce::String::fromUTF8(u8"Bass / Inversion (转位低音):"), 20, 188, 160, 24, juce::Justification::centredLeft);
-    g.drawText(juce::String::fromUTF8(u8"Roman Degree (级数):"), 20, 228, 140, 24, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Root", u8"根音"), 20, 62, 48, 26, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Quality", u8"和弦性质"), 176, 62, 64, 26, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Tensions (select multiple)", u8"附加音（可多选）"), 20, 99, getWidth() - 40, 24, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Bass / inversion", u8"低音与转位"), 20, 190, 128, 26, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Roman numeral", u8"罗马数字级数"), 20, 230, 128, 26, juce::Justification::centredLeft);
 }
 
 void ChordEditorDialog::resized()
 {
     lblPreview.setBounds(20, 12, getWidth() - 40, 42);
 
-    rootCombo.setBounds(115, 68, 95, 26);
-    qualityCombo.setBounds(315, 68, 105, 26);
+    rootCombo.setBounds(72, 62, 84, 26);
+    qualityCombo.setBounds(244, 62, getWidth() - 264, 26);
 
-    // Tension Buttons 2x4 grid
-    int tx = 20, ty = 134, tw = 48, th = 22;
-    btnTension_b9.setBounds(tx, ty, tw, th);
-    btnTension_9.setBounds(tx + 52, ty, tw, th);
-    btnTension_sharp9.setBounds(tx + 104, ty, tw, th);
-    btnTension_11.setBounds(tx + 156, ty, tw, th);
+    const int columnWidth = (getWidth() - 40) / 4;
+    int index = 0;
+    for (auto* button : { &btnTension_b9, &btnTension_9, &btnTension_sharp9, &btnTension_11,
+                          &btnTension_sharp11, &btnTension_b13, &btnTension_13, &btnTension_alt })
+    {
+        button->setBounds(20 + (index % 4) * columnWidth, 126 + (index / 4) * 28, columnWidth, 24);
+        ++index;
+    }
 
-    btnTension_sharp11.setBounds(tx + 212, ty, tw + 4, th);
-    btnTension_b13.setBounds(tx + 270, ty, tw + 4, th);
-    btnTension_13.setBounds(tx + 328, ty, tw, th);
-    btnTension_alt.setBounds(tx + 380, ty, tw, th);
-
-    bassInversionCombo.setBounds(185, 188, 160, 26);
-    romanEditor.setBounds(185, 228, 90, 26);
+    bassInversionCombo.setBounds(156, 190, getWidth() - 176, 26);
+    romanEditor.setBounds(156, 230, getWidth() - 176, 26);
 
     btnCancel.setBounds(getWidth() - 170, getHeight() - 44, 70, 28);
     btnOk.setBounds(getWidth() - 90, getHeight() - 44, 70, 28);
 }
 
-void ChordEditorDialog::showModal(const ChordEvent& chord, std::function<void(const juce::String&, const juce::String&)> onConfirm)
+void ChordEditorDialog::showModal(const ChordEvent& chord, const KeyLayout& context, Confirm onConfirm)
 {
-    auto dialog = std::make_unique<ChordEditorDialog>(chord, onConfirm);
+    auto dialog = std::make_unique<ChordEditorDialog>(chord, std::move(onConfirm), context);
     juce::DialogWindow::LaunchOptions opt;
-    opt.dialogTitle = "Edit Chord";
+    opt.dialogTitle = localizedUiText("Edit Chord", u8"编辑和弦");
     opt.dialogBackgroundColour = CubaseTheme::bgPanel();
     opt.content.setOwned(dialog.release());
     opt.useNativeTitleBar = true;
@@ -349,6 +318,7 @@ ModeEditorDialog::ModeEditorDialog(const ModeEvent& initialMode,
     colorCombo.setSelectedId(chosenColorId, juce::dontSendNotification);
     addAndMakeVisible(colorCombo);
 
+    setEditorButtonText(btnOk, btnCancel);
     addAndMakeVisible(btnCancel);
     btnCancel.setColour(juce::TextButton::buttonColourId, CubaseTheme::buttonBackground());
     btnCancel.setColour(juce::TextButton::textColourOffId, CubaseTheme::textPrimary());
@@ -430,11 +400,11 @@ void ModeEditorDialog::paint(juce::Graphics& g)
 {
     g.fillAll(CubaseTheme::bgPanel());
     g.setColour(CubaseTheme::textSecondary());
-    g.setFont(12.0f);
-    g.drawText("Section Name:", 20, 20, 100, 26, juce::Justification::centredLeft);
-    g.drawText("Tonic (Key):", 20, 60, 100, 26, juce::Justification::centredLeft);
-    g.drawText("Scale / Mode:", 20, 100, 100, 26, juce::Justification::centredLeft);
-    g.drawText("Track Color:", 20, 140, 100, 26, juce::Justification::centredLeft);
+    g.setFont(CubaseTheme::getFont(12.0f));
+    g.drawText(localizedUiText("Section name", u8"段落名称"), 20, 20, 100, 26, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Tonic", u8"主音"), 20, 60, 100, 26, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Scale / mode", u8"音阶与调式"), 20, 100, 100, 26, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Track color", u8"轨道颜色"), 20, 140, 100, 26, juce::Justification::centredLeft);
 }
 
 void ModeEditorDialog::resized()
@@ -458,7 +428,7 @@ void ModeEditorDialog::showModal(const ModeEvent& mode,
 {
     auto dialog = std::make_unique<ModeEditorDialog>(mode, onRealtimeChange, onCancel, onFinish);
     juce::DialogWindow::LaunchOptions opt;
-    opt.dialogTitle = "Edit Tonality / Mode";
+    opt.dialogTitle = localizedUiText("Edit Tonality / Mode", u8"编辑调性与调式");
     opt.dialogBackgroundColour = CubaseTheme::bgPanel();
     opt.content.setOwned(dialog.release());
     opt.useNativeTitleBar = true;
@@ -483,6 +453,7 @@ MarkerEditorDialog::MarkerEditorDialog(const MarkerEvent& initialMarker, std::fu
     colorCombo.setSelectedId(1);
     addAndMakeVisible(colorCombo);
 
+    setEditorButtonText(btnOk, btnCancel);
     addAndMakeVisible(btnOk);
     addAndMakeVisible(btnCancel);
 
@@ -516,9 +487,9 @@ void MarkerEditorDialog::paint(juce::Graphics& g)
 {
     g.fillAll(CubaseTheme::bgPanel());
     g.setColour(CubaseTheme::textSecondary());
-    g.setFont(12.0f);
-    g.drawText("Marker Label:", 20, 22, 100, 26, juce::Justification::centredLeft);
-    g.drawText("Color Tag:", 20, 62, 100, 26, juce::Justification::centredLeft);
+    g.setFont(CubaseTheme::getFont(12.0f));
+    g.drawText(localizedUiText("Marker label", u8"标记名称"), 20, 22, 92, 26, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Color", u8"颜色"), 20, 62, 92, 26, juce::Justification::centredLeft);
 }
 
 void MarkerEditorDialog::resized()
@@ -534,7 +505,7 @@ void MarkerEditorDialog::showModal(const MarkerEvent& marker, std::function<void
 {
     auto dialog = std::make_unique<MarkerEditorDialog>(marker, onConfirm);
     juce::DialogWindow::LaunchOptions opt;
-    opt.dialogTitle = "Edit Marker";
+    opt.dialogTitle = localizedUiText("Edit Marker", u8"编辑标记");
     opt.dialogBackgroundColour = CubaseTheme::bgPanel();
     opt.content.setOwned(dialog.release());
     opt.useNativeTitleBar = true;
@@ -565,6 +536,7 @@ TimeSigEditorDialog::TimeSigEditorDialog(const TimeSignatureEvent& initialSig, s
 
     addAndMakeVisible(denCombo);
 
+    setEditorButtonText(btnOk, btnCancel);
     addAndMakeVisible(btnOk);
     addAndMakeVisible(btnCancel);
 
@@ -597,9 +569,9 @@ void TimeSigEditorDialog::paint(juce::Graphics& g)
 {
     g.fillAll(CubaseTheme::bgPanel());
     g.setColour(CubaseTheme::textSecondary());
-    g.setFont(12.0f);
-    g.drawText("Numerator (Beats):", 20, 20, 120, 26, juce::Justification::centredLeft);
-    g.drawText("Denominator (Value):", 20, 56, 120, 26, juce::Justification::centredLeft);
+    g.setFont(CubaseTheme::getFont(12.0f));
+    g.drawText(localizedUiText("Numerator", u8"分子（每小节拍数）"), 20, 20, 120, 26, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Denominator", u8"分母（拍单位）"), 20, 56, 120, 26, juce::Justification::centredLeft);
 }
 
 void TimeSigEditorDialog::resized()
@@ -615,7 +587,7 @@ void TimeSigEditorDialog::showModal(const TimeSignatureEvent& sig, std::function
 {
     auto dialog = std::make_unique<TimeSigEditorDialog>(sig, onConfirm);
     juce::DialogWindow::LaunchOptions opt;
-    opt.dialogTitle = "Edit Time Signature";
+    opt.dialogTitle = localizedUiText("Edit Time Signature", u8"编辑拍号");
     opt.dialogBackgroundColour = CubaseTheme::bgPanel();
     opt.content.setOwned(dialog.release());
     opt.useNativeTitleBar = true;
@@ -638,11 +610,12 @@ TempoEditorDialog::TempoEditorDialog(const TempoEvent& initialTempo, std::functi
     bpmSlider.setColour(juce::Slider::textBoxTextColourId, CubaseTheme::textPrimary());
     addAndMakeVisible(bpmSlider);
 
-    transitionCombo.addItem(juce::String::fromUTF8((const char*)u8"Jump / 立即步进"), 1);
-    transitionCombo.addItem(juce::String::fromUTF8((const char*)u8"Ramp / 线性渐变"), 2);
+    transitionCombo.addItem(localizedUiText("Jump", u8"立即切换"), 1);
+    transitionCombo.addItem(localizedUiText("Linear ramp", u8"线性渐变"), 2);
     transitionCombo.setSelectedId(initialTempo.type == TempoTransitionType::Ramp ? 2 : 1);
     addAndMakeVisible(transitionCombo);
 
+    setEditorButtonText(btnOk, btnCancel);
     addAndMakeVisible(btnOk);
     addAndMakeVisible(btnCancel);
 
@@ -672,9 +645,9 @@ void TempoEditorDialog::paint(juce::Graphics& g)
 {
     g.fillAll(CubaseTheme::bgPanel());
     g.setColour(CubaseTheme::textSecondary());
-    g.setFont(12.0f);
-    g.drawText(juce::String::fromUTF8((const char*)u8"速度 (BPM):"), 20, 20, 120, 26, juce::Justification::centredLeft);
-    g.drawText(juce::String::fromUTF8((const char*)u8"过渡类型 (Transition):"), 20, 56, 120, 26, juce::Justification::centredLeft);
+    g.setFont(CubaseTheme::getFont(12.0f));
+    g.drawText(localizedUiText("Tempo (BPM)", u8"速度（BPM）"), 20, 20, 120, 26, juce::Justification::centredLeft);
+    g.drawText(localizedUiText("Transition", u8"过渡类型"), 20, 56, 120, 26, juce::Justification::centredLeft);
 }
 
 void TempoEditorDialog::resized()
@@ -690,7 +663,7 @@ void TempoEditorDialog::showModal(const TempoEvent& tempo, std::function<void(do
 {
     auto dialog = std::make_unique<TempoEditorDialog>(tempo, onConfirm);
     juce::DialogWindow::LaunchOptions opt;
-    opt.dialogTitle = juce::String::fromUTF8((const char*)u8"编辑速度节点 (Edit Tempo)");
+    opt.dialogTitle = localizedUiText("Edit Tempo", u8"编辑速度节点");
     opt.dialogBackgroundColour = CubaseTheme::bgPanel();
     opt.content.setOwned(dialog.release());
     opt.useNativeTitleBar = true;
@@ -739,7 +712,7 @@ public:
         g.setColour(CubaseTheme::textSecondary());
         for (int row = 0; row < 3; ++row)
             for (int col = 0; col < 2; ++col)
-                g.fillEllipse(14.0f + col * 6.0f, 15.0f + row * 7.0f, 2.5f, 2.5f);
+                g.fillEllipse(14.0f + col * 6.0f, getHeight() * 0.5f - 8.0f + row * 7.0f, 2.5f, 2.5f);
 
         g.setColour(CubaseTheme::textPrimary());
         g.setFont(CubaseTheme::getFont(11.5f, true));
@@ -750,7 +723,10 @@ public:
     void resized() override
     {
         if (hasSettings)
-            settingsButton.setBounds(getWidth() - 82, 8, 72, getHeight() - 16);
+        {
+            const int padding = getHeight() >= 42 ? 8 : 4;
+            settingsButton.setBounds(getWidth() - 82, padding, 72, getHeight() - 2 * padding);
+        }
     }
 
     void mouseDrag(const juce::MouseEvent& event) override
@@ -1008,7 +984,10 @@ SectionsManagerDialog::SectionsManagerDialog(const ManagerData& initialData,
     };
     addAndMakeVisible(btnCancel);
 
-    setSize(1120, 600);
+    const auto& displays = juce::Desktop::getInstance().getDisplays();
+    const auto* display = displays.getDisplayForPoint(juce::Desktop::getMousePosition());
+    setSize(display ? std::clamp(display->userArea.getWidth() - 32, 860, 1120) : 1120,
+            display ? std::clamp(display->userArea.getHeight() - 64, 544, 600) : 600);
     loadContextToUi(currentContextIndex);
 }
 
@@ -1200,6 +1179,12 @@ void SectionsManagerDialog::resized()
                             laneWidth, laneHeight);
 
     std::array<int, 3> laneCardCounts {};
+    std::array<int, 3> laneStrides {};
+    for (size_t i = 0; i < lanes.size(); ++i)
+    {
+        const int count = cardCountInLane(lanes[i]->position);
+        laneStrides[i] = std::min(54, (laneHeight - 60) / std::max(1, count));
+    }
     for (const auto& item : getItemsForContext(currentContextIndex))
     {
         const auto lane = (size_t)item.position;
@@ -1207,8 +1192,8 @@ void SectionsManagerDialog::resized()
             return card->itemId == item.id;
         });
         if (it != cards.end())
-            (*it)->setBounds(10, 58 + laneCardCounts[lane]++ * 54,
-                             laneWidth - 20, 46);
+            (*it)->setBounds(10, 58 + laneCardCounts[lane]++ * laneStrides[lane],
+                             laneWidth - 20, laneStrides[lane] - (laneStrides[lane] < 38 ? 4 : 8));
     }
 
     const int footerTop = getHeight() - 80;
@@ -1457,7 +1442,7 @@ ChordAnalysisSettingsDialog::ChordAnalysisSettingsDialog(std::function<void()> o
     lblPreviewChord.setJustificationType(juce::Justification::centred);
     grpPreview.addAndMakeVisible(lblPreviewChord);
 
-    lblPreviewRoman.setText(juce::String::fromUTF8(u8"级数: Imaj7"), juce::dontSendNotification);
+    lblPreviewRoman.setText(localizedUiText("Degree: Imaj7", u8"级数：Imaj7"), juce::dontSendNotification);
     lblPreviewRoman.setJustificationType(juce::Justification::centred);
     grpPreview.addAndMakeVisible(lblPreviewRoman);
 
@@ -1494,7 +1479,6 @@ ChordAnalysisSettingsDialog::ChordAnalysisSettingsDialog(std::function<void()> o
     };
     addAndMakeVisible(btnCancel);
 
-    updatePreview();
     setSize(540, 560);
 }
 
@@ -1550,45 +1534,25 @@ void ChordAnalysisSettingsDialog::updatePreview()
             break;
     }
 
-    auto pArea = grpPreview.getLocalBounds().reduced(8, 20);
-    int cH = juce::roundToInt(chordFont * 1.35f);
-    int rH = juce::roundToInt(romanFont * 1.35f);
-
-    if (orient == 1) // Horizontal Inline
+    auto preview = grpPreview.getLocalBounds().reduced(10, 0).withTrimmedTop(20).withTrimmedBottom(8);
+    if (mode != 0)
     {
-        int rowH = std::clamp(std::max(cH, rH), 24, pArea.getHeight());
-        auto row = pArea.removeFromTop(rowH);
-        if (mode == 0) // Both
-        {
-            int halfW = row.getWidth() / 2;
-            lblPreviewChord.setBounds(row.removeFromLeft(halfW));
-            lblPreviewRoman.setBounds(row);
-        }
-        else if (mode == 1) // Chord only
-        {
-            lblPreviewChord.setBounds(row);
-        }
-        else if (mode == 2) // Roman only
-        {
-            lblPreviewRoman.setBounds(row);
-        }
+        (mode == 1 ? lblPreviewChord : lblPreviewRoman).setBounds(preview);
     }
-    else // Vertical Stack
+    else if (orient == 1)
     {
-        if (mode == 0)
-        {
-            lblPreviewChord.setBounds(pArea.removeFromTop(std::min(cH, pArea.getHeight() / 2)));
-            pArea.removeFromTop(2);
-            lblPreviewRoman.setBounds(pArea.removeFromTop(std::min(rH, pArea.getHeight())));
-        }
-        else if (mode == 1)
-        {
-            lblPreviewChord.setBounds(pArea.removeFromTop(std::min(cH + 4, pArea.getHeight())));
-        }
-        else if (mode == 2)
-        {
-            lblPreviewRoman.setBounds(pArea.removeFromTop(std::min(rH + 4, pArea.getHeight())));
-        }
+        lblPreviewChord.setBounds(preview.removeFromLeft(preview.getWidth() / 2));
+        lblPreviewRoman.setBounds(preview);
+    }
+    else
+    {
+        const int chordHeight = juce::roundToInt(chordFont) + 8;
+        const int romanHeight = juce::roundToInt(romanFont) + 8;
+        constexpr int gap = 4;
+        preview.removeFromTop(std::max(0, (preview.getHeight() - chordHeight - romanHeight - gap) / 2));
+        lblPreviewChord.setBounds(preview.removeFromTop(chordHeight));
+        preview.removeFromTop(gap);
+        lblPreviewRoman.setBounds(preview.removeFromTop(romanHeight));
     }
 }
 
@@ -1655,10 +1619,11 @@ ChordShapeSettingsDialog::ChordShapeSettingsDialog(std::function<void()> onAppli
 
     explanation.setText(localizedUiText(
         "Natural stacking follows the current mode and is always available.",
-        u8"默认使用当前调式内的自然高叠；调内按钮始终显示。"),
+        u8"默认按当前调式自然高叠，调内按钮始终显示。"),
         juce::dontSendNotification);
     explanation.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
-    explanation.setFont(CubaseTheme::getFont(11.5f));
+    explanation.setFont(CubaseTheme::getFont(12.0f));
+    explanation.setMinimumHorizontalScale(1.0f);
     addAndMakeVisible(explanation);
 
     saveButton.setButtonText(localizedUiText("Save", u8"保存"));
@@ -1692,7 +1657,7 @@ void ChordShapeSettingsDialog::paint(juce::Graphics& g)
 void ChordShapeSettingsDialog::resized()
 {
     showDirections.setBounds(20, 45, getWidth() - 40, 26);
-    explanation.setBounds(25, 80, getWidth() - 50, 28);
+    explanation.setBounds(42, 73, getWidth() - 62, 34);
     cancelButton.setBounds(getWidth() - 190, getHeight() - 46, 80, 29);
     saveButton.setBounds(getWidth() - 99, getHeight() - 46, 80, 29);
 }
@@ -1715,7 +1680,7 @@ void ChordShapeSettingsDialog::showModal(std::function<void()> onApplied)
 BarOffsetDialog::BarOffsetDialog(int initialOffset, std::function<void(int)> onConfirm)
     : confirmCallback(std::move(onConfirm)), currentOffset(initialOffset)
 {
-    lblTitle.setText(juce::String::fromUTF8(u8"走带小节编号偏移设置 (Bar Number Offset)"), juce::dontSendNotification);
+    lblTitle.setText(localizedUiText("Bar number offset", u8"小节编号偏移"), juce::dontSendNotification);
     lblTitle.setFont(CubaseTheme::getFont(13.0f, true));
     lblTitle.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
     lblTitle.setJustificationType(juce::Justification::centred);
@@ -1750,19 +1715,19 @@ BarOffsetDialog::BarOffsetDialog(int initialOffset, std::function<void(int)> onC
     addAndMakeVisible(sliderOffset);
 
     // Presets
-    btnPresetStandard.setButtonText(juce::String::fromUTF8(u8"标准工程 (从第 1 小节开始 / 偏移 0)"));
+    btnPresetStandard.setButtonText(localizedUiText("Standard (bar 1, offset 0)", u8"标准工程（第 1 小节开始，偏移 0）"));
     btnPresetStandard.onClick = [this]() { setOffsetValue(0); };
     addAndMakeVisible(btnPresetStandard);
 
-    btnPresetPickup.setButtonText(juce::String::fromUTF8(u8"弱起小节 (从第 0 小节开始 / 偏移 -1)"));
+    btnPresetPickup.setButtonText(localizedUiText("Pickup (bar 0, offset -1)", u8"弱起小节（第 0 小节开始，偏移 -1）"));
     btnPresetPickup.onClick = [this]() { setOffsetValue(-1); };
     addAndMakeVisible(btnPresetPickup);
 
-    btnPresetCountIn.setButtonText(juce::String::fromUTF8(u8"预备拍 2 小节 (从第 -1 小节开始 / 偏移 -2)"));
+    btnPresetCountIn.setButtonText(localizedUiText("2-bar count-in (bar -1, offset -2)", u8"预备拍 2 小节（第 -1 小节开始，偏移 -2）"));
     btnPresetCountIn.onClick = [this]() { setOffsetValue(-2); };
     addAndMakeVisible(btnPresetCountIn);
 
-    btnPresetIntro.setButtonText(juce::String::fromUTF8(u8"前奏 4 小节 (从第 -3 小节开始 / 偏移 -4)"));
+    btnPresetIntro.setButtonText(localizedUiText("4-bar intro (bar -3, offset -4)", u8"前奏 4 小节（第 -3 小节开始，偏移 -4）"));
     btnPresetIntro.onClick = [this]() { setOffsetValue(-4); };
     addAndMakeVisible(btnPresetIntro);
 
@@ -1774,7 +1739,7 @@ BarOffsetDialog::BarOffsetDialog(int initialOffset, std::function<void(int)> onC
     lblMappingExplanation.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(lblMappingExplanation);
 
-    btnOk.setButtonText(juce::String::fromUTF8(u8"确定"));
+    setEditorButtonText(btnOk, btnCancel);
     btnOk.setColour(juce::TextButton::buttonColourId, CubaseTheme::accentCyan());
     btnOk.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
     btnOk.onClick = [this]() {
@@ -1784,7 +1749,6 @@ BarOffsetDialog::BarOffsetDialog(int initialOffset, std::function<void(int)> onC
     };
     addAndMakeVisible(btnOk);
 
-    btnCancel.setButtonText(juce::String::fromUTF8(u8"取消"));
     btnCancel.onClick = [this]() {
         if (auto* w = findParentComponentOfClass<juce::DialogWindow>())
             w->exitModalState(0);
@@ -1792,7 +1756,7 @@ BarOffsetDialog::BarOffsetDialog(int initialOffset, std::function<void(int)> onC
     addAndMakeVisible(btnCancel);
 
     setOffsetValue(currentOffset);
-    setSize(440, 320);
+    setSize(440, 350);
 }
 
 void BarOffsetDialog::setOffsetValue(int val)
@@ -1809,7 +1773,8 @@ void BarOffsetDialog::setOffsetValue(int val)
 void BarOffsetDialog::updateReadout()
 {
     int startBarNumber = 1 + currentOffset;
-    juce::String text = juce::String::fromUTF8(u8"标尺起始点 (0.0 拍) 对应标记为：第 ") + juce::String(startBarNumber) + juce::String::fromUTF8(u8" 小节");
+    const auto text = localizedUiText("The ruler starts at bar ", u8"标尺起点（第 0 拍）为第 ")
+                    + juce::String(startBarNumber) + localizedUiText(" (beat 0)", u8" 小节");
     lblMappingExplanation.setText(text, juce::dontSendNotification);
 }
 
@@ -1840,10 +1805,10 @@ void BarOffsetDialog::resized()
     btnPresetCountIn.setBounds(30, py, getWidth() - 60, ph); py += ph + 6;
     btnPresetIntro.setBounds(30, py, getWidth() - 60, ph); py += ph + 10;
 
-    lblMappingExplanation.setBounds(24, py, getWidth() - 48, 30);
+    lblMappingExplanation.setBounds(30, py, getWidth() - 60, 30);
 
-    btnCancel.setBounds(getWidth() - 175, getHeight() - 38, 75, 26);
-    btnOk.setBounds(getWidth() - 90, getHeight() - 38, 75, 26);
+    btnCancel.setBounds(getWidth() - 190, getHeight() - 42, 75, 28);
+    btnOk.setBounds(getWidth() - 105, getHeight() - 42, 75, 28);
 }
 
 void BarOffsetDialog::showModal(TrackModel& trackModel)
@@ -1853,7 +1818,7 @@ void BarOffsetDialog::showModal(TrackModel& trackModel)
     });
 
     juce::DialogWindow::LaunchOptions opt;
-    opt.dialogTitle = juce::String::fromUTF8(u8"小节编号偏移 (Bar Number Offset)");
+    opt.dialogTitle = localizedUiText("Bar number offset", u8"小节编号偏移");
     opt.dialogBackgroundColour = CubaseTheme::bgPanel();
     opt.content.setOwned(dialog.release());
     opt.useNativeTitleBar = true;
@@ -1870,11 +1835,12 @@ QuickChordSettingsDialog::QuickChordSettingsDialog(std::function<void()> onAppli
     addAndMakeVisible(complexMode);
 
     explanation.setText(localizedUiText(
-        "Simple mode shows common chords; complex mode shows the full catalog.",
-        u8"简单模式显示常用和弦；复杂模式显示完整和弦目录。"),
+        "Show all chords. Turn off to show only common chords.",
+        u8"开启后显示全部和弦，关闭后仅显示常用和弦。"),
         juce::dontSendNotification);
     explanation.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
-    explanation.setFont(CubaseTheme::getFont(11.5f));
+    explanation.setFont(CubaseTheme::getFont(12.0f));
+    explanation.setMinimumHorizontalScale(1.0f);
     addAndMakeVisible(explanation);
 
     preserveTiming.setButtonText(localizedUiText(
@@ -1888,11 +1854,12 @@ QuickChordSettingsDialog::QuickChordSettingsDialog(std::function<void()> onAppli
     addAndMakeVisible(preserveTiming);
 
     timingExplanation.setText(localizedUiText(
-        "Map voices by pitch; keep their start, length and velocity.",
+        "Match voices by pitch and keep their start, length and velocity.",
         u8"按音高对应声部，保留原音符的起点、时长和力度。"),
         juce::dontSendNotification);
     timingExplanation.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
-    timingExplanation.setFont(CubaseTheme::getFont(11.5f));
+    timingExplanation.setFont(CubaseTheme::getFont(12.0f));
+    timingExplanation.setMinimumHorizontalScale(1.0f);
     addAndMakeVisible(timingExplanation);
 
     saveButton.setButtonText(localizedUiText("Save", u8"保存"));
@@ -1912,7 +1879,7 @@ QuickChordSettingsDialog::QuickChordSettingsDialog(std::function<void()> onAppli
         if (auto* window = findParentComponentOfClass<juce::DialogWindow>())
             window->exitModalState(0);
     };
-    setSize(480, 218);
+    setSize(480, 238);
 }
 
 void QuickChordSettingsDialog::paint(juce::Graphics& g)
@@ -1927,9 +1894,9 @@ void QuickChordSettingsDialog::paint(juce::Graphics& g)
 void QuickChordSettingsDialog::resized()
 {
     complexMode.setBounds(20, 45, getWidth() - 40, 26);
-    explanation.setBounds(25, 80, getWidth() - 50, 28);
-    preserveTiming.setBounds(20, 111, getWidth() - 40, 26);
-    timingExplanation.setBounds(25, 142, getWidth() - 50, 24);
+    explanation.setBounds(42, 73, getWidth() - 62, 34);
+    preserveTiming.setBounds(20, 116, getWidth() - 40, 26);
+    timingExplanation.setBounds(42, 144, getWidth() - 62, 34);
     cancelButton.setBounds(getWidth() - 190, getHeight() - 46, 80, 29);
     saveButton.setBounds(getWidth() - 99, getHeight() - 46, 80, 29);
 }

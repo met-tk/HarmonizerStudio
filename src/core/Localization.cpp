@@ -1,3 +1,4 @@
+#include "AppPaths.h"
 #include "Localization.h"
 
 namespace Harmonizer
@@ -27,7 +28,7 @@ void Localization::setLanguage(Language lang)
 
 void Localization::saveConfig()
 {
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
+    auto dir = AppPaths::dataDirectory();
     dir.createDirectory();
     auto file = dir.getChildFile("language_settings.xml");
 
@@ -40,7 +41,7 @@ void Localization::saveConfig()
 
 void Localization::loadConfig()
 {
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
+    auto dir = AppPaths::dataDirectory();
     auto file = dir.getChildFile("language_settings.xml");
     if (!file.existsAsFile())
         return;
@@ -73,9 +74,15 @@ void Localization::initDictionary()
         zhStrings[juce::String::fromUTF8(en)] = juce::String::fromUTF8(zh);
     };
 
+    add("Cannot merge MIDI parts", "无法合并 MIDI 片段");
+    add("Merging would unmute MIDI messages. Select parts with the same mute state.",
+        "合并会让静音片段的 MIDI 消息重新生效。请选择静音状态相同的片段。");
+
     // VST loading, recovery and scan feedback
+    add("VST Load Failed", "VST 插件加载失败");
     add("Retry Load", "重试加载");
     add("Retry Failed", "重试失败插件");
+    add("Select an unlocked instrument track to configure the sound.", "请选择未锁定的乐器轨来设置音色。");
     add("Blocked", "已隔离");
     add("General", "常规");
     add("General / Editing Preferences:", "常规与编辑设置：");
@@ -118,12 +125,42 @@ void Localization::initDictionary()
     add("Transport", "走带");
     add("Help", "帮助");
     add("New Project", "新建工程");
+    add("Edit the tempo segment at the playhead", "编辑播放头所在段的速度");
+    add("Edit the meter segment at the playhead", "编辑播放头所在段的拍号");
+    add("Tempo track locked or inside a ramp. Edit an unlocked tempo point.", "速度轨已锁定或当前处于渐变段内。请编辑未锁定的速度节点。");
+    add("Custom scale", "自定义音阶");
+    add("Choose a unique scale name up to 128 characters.", "请使用未占用的音阶名，最多 128 个字符。");
+    add("Missing scale definitions", "工程缺少音阶定义");
+    add("MIDI notes are intact. Recreate these scales or choose another scale before using scale-based edits.",
+        "已保留 MIDI 音符。请先补回这些音阶的定义或选择其他音阶，再进行依赖音阶的编辑。");
+    add("Unsaved changes", "工程尚未保存");
+    add("Save changes before continuing?", "继续之前要保存当前工程的更改吗？");
+    add("Discard", "放弃更改");
+    add("Open Harmonizer Project", "打开 Harmonizer 工程");
+    add("Save Harmonizer Project", "保存 Harmonizer 工程");
+    add("Open Project Failed", "打开工程失败");
+    add("The selected project could not be loaded.", "无法读取所选工程，当前工程仍保留。");
+    add("Save Project Failed", "保存工程失败");
+    add("The project could not be saved.", "无法保存工程，当前更改仍保留。");
+    add("Export MIDI (Loop Range)...", "导出 MIDI（循环范围）...");
+    add("Export MIDI (Full Project)...", "导出 MIDI（整个工程）...");
+    add("MIDI Export Failed", "导出 MIDI 失败");
+    add("No unmuted notes in the selection or active clip.", "选区或活动片段中没有可导出的非静音音符。");
+    add("The MIDI file could not be written.", "无法写入 MIDI 文件。");
     add("Open Project... (Ctrl+O)", "打开工程... (Ctrl+O)");
     add("Save Project (Ctrl+S)", "保存工程 (Ctrl+S)");
     add("Save Project As...", "工程另存为...");
     add("Import MIDI File (.mid)...", "导入 MIDI 文件 (.mid)...");
     add("Export MIDI File (.mid)...", "导出 MIDI 文件 (.mid)...");
     add("Workspace", "工作区");
+    add("Save Workspace", "保存工作区");
+    add("Load Workspace", "加载工作区");
+    add("Save Workspace Preset", "保存工作区预设");
+    add("Load Workspace Preset", "加载工作区预设");
+    add("Workspace preset saved successfully!", "工作区预设已保存。");
+    add("Workspace preset could not be saved.", "无法保存工作区预设。");
+    add("Workspace preset loaded successfully!", "工作区预设已加载。");
+    add("Invalid workspace file.", "工作区文件无效。");
     add("Split Layout (Default)", "上下分栏视图 (默认)");
     add("Arranger Only (Full Screen)", "仅编排轨道视图 (全屏)");
     add("Key Editor Only (Full Screen)", "仅钢琴卷帘窗视图 (全屏)");
@@ -194,6 +231,18 @@ void Localization::initDictionary()
     add("Extracts polyphonic MIDI harmonies to Chord blocks", "从乐器轨音符自动解析和弦并填充和弦块");
     add("Mode Track Inspector", "调式轨属性检查器");
     add("Analyze & Populate Modes", "全曲调式分析与填充");
+    add("Mode track populated with", "已写入调式");
+    add("No Mode Track found in project.", "工程中没有调式轨。");
+    add("No MIDI notes found to analyze modes from.", "没有可供分析的 MIDI 音符。");
+    add("Extract Chords", "提取和弦");
+    add("No Chord track found in project. Please add a Chord track first.", "工程中没有和弦轨。");
+    add("No MIDI notes found to analyze chords from.", "没有可供提取和弦的 MIDI 音符。");
+    add("Could not reliably identify chords from notes.", "没有可以可靠写入的和弦。");
+    add("The MIDI span is too long to analyze safely.", "音符跨度过长，已保留原和弦轨。");
+    add("Chords written", "已写入和弦数");
+    add("Existing events replaced", "替换原有和弦数");
+    add("Bars left unchanged", "跳过的小节数");
+    add("Requires one clear chord per bar and no crossing events.", "每小节需识别出一个明确的和弦，跨小节的已有和弦会保留。");
     add("Governs tonality, scales, and chromatic modal guidance", "统领全曲各段落调式、音阶与钢琴卷帘窗色彩标注");
     add("Marker Inspector", "标记轨属性检查器");
     add("Pure arrangement milestones with overlapping stacking", "段落结构与事件标注，支持多层叠置显示");
@@ -235,8 +284,26 @@ void Localization::initDictionary()
     add("Finds the closest chord within the current scale", "在当前调式中寻找声部移动最少的替代和弦");
     add("Exchanges tonic with sixth degree or fourth with second", "主和弦与六级、四级与二级互换");
     add("Replaces V7 with a flat-seventh dominant in a major key", "在大调中将五级属七替换为降七级属七");
+    add("Negative harmony reflection", "以主音与属音中点为轴进行负和声镜像映射");
+    add("Bartok axis substitution", "基于巴托克轴心体系替换为同功能小三度/三全音极点");
     add("Octave Up", "音符上移八度");
     add("Octave Down", "音符下移八度");
+    add("Transpose +1 Semitone", "音符上移半音");
+    add("Transpose -1 Semitone", "音符下移半音");
+    add("Scale Transpose Up", "调内音级上移");
+    add("Scale Transpose Down", "调内音级下移");
+    add("Quantize Notes", "量化选中音符");
+    add("Legato Notes", "音符连奏对齐");
+    add("Chord Invert Up", "和弦转位上翻");
+    add("Chord Invert Down", "和弦转位下翻");
+    add("Legato", "连奏对齐");
+    add("Scale Transpose +1 (Alt+Up)", "调内音级上移 +1 (Alt+Up)");
+    add("Scale Transpose -1 (Alt+Down)", "调内音级下移 -1 (Alt+Down)");
+    add("Chord Invert Up (Ctrl+Up)", "和弦转位上翻 (Ctrl+Up)");
+    add("Chord Invert Down (Ctrl+Down)", "和弦转位下翻 (Ctrl+Down)");
+    add("Strum Chord", "和弦扫弦化");
+    add("Arpeggiate Chord", "和弦分解琶音化");
+    add("Change Chord Voicing", "调整和弦排列");
     add("Secondary Dominant", "生成副属和弦");
     add("Harmonic Settings", "副属和弦设置");
     add("Expand Detailed Settings", "展开详细设置");
@@ -268,6 +335,10 @@ void Localization::initDictionary()
     add("Audio Hardware", "音频设备与驱动");
     add("VST3 Plugins", "VST3 插件管理");
     add("Keyboard Shortcuts", "快捷键对照");
+    add("Assign Key Shortcut", "设置快捷键");
+    add("Press any key combination on your keyboard:", "请按下要使用的快捷键");
+    add("Waiting for input...", "等待输入…");
+    add("Assign", "设置");
     add("Language", "语言 / Language");
     add("Language / 语言", "语言 / Language");
     add("Scan for VST3 Plugins", "扫描 VST3 插件目录");

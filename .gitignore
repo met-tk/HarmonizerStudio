@@ -2,6 +2,9 @@
 /build/
 /bin/
 /out/
+/dist/
+/tools/
+/build-release/
 *.exe
 *.dll
 *.pdb

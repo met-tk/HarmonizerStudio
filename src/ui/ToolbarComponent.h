@@ -68,6 +68,28 @@ public:
         DAWIcon type;
     };
 
+    class DragMidiButton : public juce::Component,
+                           public juce::SettableTooltipClient
+    {
+    public:
+        DragMidiButton(MidiModel& model, TrackModel*& trackModelRef);
+        void paint(juce::Graphics& g) override;
+        void mouseEnter(const juce::MouseEvent&) override;
+        void mouseExit(const juce::MouseEvent&) override;
+        void mouseDown(const juce::MouseEvent& e) override;
+        void mouseDrag(const juce::MouseEvent& e) override;
+        void mouseUp(const juce::MouseEvent& e) override;
+        void refreshText();
+
+    private:
+        MidiModel& midiModel;
+        TrackModel*& trackModel;
+        bool hovered = false;
+        bool pressed = false;
+        bool dragStarted = false;
+        juce::File buildDragExportFile() const;
+    };
+
 private:
     // Cubase Editing Tools with Monochrome Vector Icons (Independent Regular Buttons)
     VectorIconButton btnSelect { DAWIcon::Select, juce::String::fromUTF8(u8"1: 选择工具 (Select Tool) [1]") };
@@ -86,6 +108,9 @@ private:
 
     // Inspector layout / sections button
     juce::TextButton btnInspectorSections { "Sections" };
+
+    // External Drag & Drop MIDI export to DAW
+    DragMidiButton btnDragMidi { midiModel, trackModel };
 
     // Multi-track visibility in Piano Roll
     juce::TextButton btnVisibleTracks { juce::String::fromUTF8(u8"显示轨道") };

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <vector>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Harmonizer
 {
@@ -32,7 +34,22 @@ inline std::vector<NoteEvent> materialiseChordPlan(
 {
     std::vector<NoteEvent> result;
     result.reserve(source.size() + added.size());
-    for (const auto& note : source)
+    // Tiny chord groups are cheaper to scan. Dense selections would
+    // otherwise search the full change list once per source note.
+    if (source.size() > 32 && changed.size() + removedIds.size() > 8)
+    {
+        std::unordered_map<int64_t, const NoteEvent*> replacements;
+        replacements.reserve(changed.size());
+        for (const auto& note : changed) replacements.emplace(note.id, &note);
+        const std::unordered_set<int64_t> removed(removedIds.begin(), removedIds.end());
+        for (const auto& note : source)
+        {
+            if (removed.contains(note.id)) continue;
+            const auto it = replacements.find(note.id);
+            result.push_back(it == replacements.end() ? note : *it->second);
+        }
+    }
+    else for (const auto& note : source)
     {
         if (std::find(removedIds.begin(), removedIds.end(), note.id) != removedIds.end())
             continue;

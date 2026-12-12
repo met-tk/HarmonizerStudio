@@ -16,16 +16,20 @@ namespace Harmonizer
 class ChordEditorDialog : public juce::Component
 {
 public:
-    ChordEditorDialog(const ChordEvent& initialChord, std::function<void(const juce::String& chordName, const juce::String& roman)> onConfirm);
+    using Confirm = std::function<void(const juce::String& chordName, const juce::String& roman)>;
+    ChordEditorDialog(const ChordEvent& initialChord, Confirm onConfirm, const KeyLayout& context = {});
     ~ChordEditorDialog() override = default;
 
     void paint(juce::Graphics& g) override;
     void resized() override;
 
-    static void showModal(const ChordEvent& chord, std::function<void(const juce::String&, const juce::String&)> onConfirm);
+    static void showModal(const ChordEvent& chord, const KeyLayout& context, Confirm onConfirm);
 
 private:
-    std::function<void(const juce::String&, const juce::String&)> confirmCallback;
+    friend int runProjectSelfTests();
+    Confirm confirmCallback;
+    int tonicPc;
+    juce::String scaleName;
 
     juce::Label lblPreview;
     juce::ComboBox rootCombo;

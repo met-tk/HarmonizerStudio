@@ -49,7 +49,7 @@ public:
 
 private:
     juce::Synthesiser synth;
-    juce::MidiBuffer pendingMidi;
+    juce::MidiBuffer pendingMidi, combinedMidi;
     juce::CriticalSection lock;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(BuiltinSynth)

@@ -585,6 +585,96 @@ inline int runReharmonizerSelfTests()
     check("octave overflow cancels all selected notes without clipping",
           !NoteEditOperations::transposeSelectedOctave(model, tracks, undo, 1)
           && model.getNotes()[0].pitch == 120 && model.getNotes()[1].pitch == 60);
+
+    // Negative Harmony & Bartok Axis Substitution tests
+    tracks.setModeTrackOverrideEnabled(false);
+    auto cMajKey = model.getKeySignature();
+    cMajKey.rootPitchClass = 0;
+    model.setKeySignature(cMajKey);
+    model.setScaleName("Ionian (Natural Major)");
+    model.setAllNotes({ note(901, 60, 0.0), note(902, 64, 0.5), note(903, 67, 1.0) });
+    const auto negC = Reharmonizer::prepare(model, tracks, ReharmonizationAlgorithm::NegativeHarmony);
+    const auto negCNotes = transformed(model, negC);
+    check("negative harmony maps C major triad in C Ionian to C minor keeping timing",
+          negC.succeeded() && negC.hasChanges()
+          && pcs(negCNotes) == std::set<int>({ 0, 3, 7 })
+          && negCNotes[0].startBeat == 0.0 && negCNotes[1].startBeat == 0.5 && negCNotes[2].startBeat == 1.0);
+
+    model.setAllNotes({ note(904, 67, 0.0), note(905, 71, 0.0), note(906, 74, 0.0), note(907, 77, 0.0) });
+    const auto negG7 = Reharmonizer::prepare(model, tracks, ReharmonizationAlgorithm::NegativeHarmony);
+    check("negative harmony maps G7 in C Ionian to {0, 2, 5, 8}",
+          negG7.succeeded() && negG7.hasChanges()
+          && pcs(transformed(model, negG7)) == std::set<int>({ 0, 2, 5, 8 }));
+
+    model.setAllNotes({ note(908, 60, 0.0), note(909, 64, 0.0), note(910, 67, 0.0) });
+    const auto axisC = Reharmonizer::prepare(model, tracks, ReharmonizationAlgorithm::AxisSubstitution);
+    check("axis substitution finds valid axis pole chord for C major",
+          axisC.succeeded() && axisC.hasChanges()
+          && (std::abs(axisC.groups.front().rootMotion) == 3 || std::abs(axisC.groups.front().rootMotion) == 6));
+
+    // NoteEditOperations extended edits
+    model.setAllNotes({ note(911, 60, 0.0), note(912, 64, 0.0), note(913, 67, 0.0) });
+    const bool semiUp = NoteEditOperations::transposeSelectedSemitone(model, tracks, undo, 1);
+    const int pitchAfterUp = model.getNotes()[0].pitch;
+    const bool semiUndo = semiUp && undo.undo();
+    const int pitchAfterUndo = model.getNotes()[0].pitch;
+    const bool semiDown = NoteEditOperations::transposeSelectedSemitone(model, tracks, undo, -1);
+    check("semitone transpose shifts pitches and supports undo",
+          semiUp && pitchAfterUp == 61 && semiUndo && pitchAfterUndo == 60
+          && semiDown && model.getNotes()[0].pitch == 59 && model.getNotes()[2].pitch == 66);
+
+    model.setAllNotes({ note(914, 127, 0.0), note(915, 60, 0.0) });
+    check("semitone overflow cancels without partial clipping",
+          !NoteEditOperations::transposeSelectedSemitone(model, tracks, undo, 1)
+          && model.getNotes()[0].pitch == 127 && model.getNotes()[1].pitch == 60);
+
+    model.setAllNotes({ note(916, 60, 0.0), note(917, 64, 0.0), note(918, 67, 0.0) });
+    const bool scaleUp1 = NoteEditOperations::transposeSelectedInScale(model, tracks, undo, 1);
+    const bool isDm = model.getNotes()[0].pitch == 62 && model.getNotes()[1].pitch == 65 && model.getNotes()[2].pitch == 69;
+    const bool scaleUp2 = NoteEditOperations::transposeSelectedInScale(model, tracks, undo, 1);
+    const bool isEm = model.getNotes()[0].pitch == 64 && model.getNotes()[1].pitch == 67 && model.getNotes()[2].pitch == 71;
+    model.setAllNotes({ note(919, 61, 0.0) });
+    const bool chromaticToScale = NoteEditOperations::transposeSelectedInScale(model, tracks, undo, 1)
+        && model.getNotes()[0].pitch == 62;
+    check("in-scale transpose steps diatonically through Dm and Em and snaps chromatic notes",
+          scaleUp1 && isDm && scaleUp2 && isEm && chromaticToScale);
+
+    model.setSnapEnabled(true);
+    model.setSnapDivision(SnapDivision::Quarter);
+    model.setAllNotes({ note(920, 60, 0.13), note(921, 64, 1.89) });
+    check("quantize aligns selected notes to snap grid",
+          NoteEditOperations::quantizeSelectedNotes(model, tracks, undo)
+          && std::abs(model.getNotes()[0].startBeat - 0.0) < 1e-6
+          && std::abs(model.getNotes()[1].startBeat - 2.0) < 1e-6);
+
+    model.setAllNotes({ note(922, 60, 0.0), note(923, 64, 0.0), note(924, 62, 2.0) });
+    check("legato extends chord group to next selected onset",
+          NoteEditOperations::legatoSelectedNotes(model, tracks, undo)
+          && std::abs(model.getNotes()[0].lengthBeats - 2.0) < 1e-6
+          && std::abs(model.getNotes()[1].lengthBeats - 2.0) < 1e-6);
+
+    model.setAllNotes({ note(925, 60, 0.0), note(926, 64, 0.0), note(927, 67, 0.0) });
+    check("strum offsets voices while keeping note end beats",
+          NoteEditOperations::strumSelectedChord(model, tracks, undo, 0.0625, true)
+          && std::abs(model.getNotes()[0].startBeat - 0.0) < 1e-6
+          && std::abs(model.getNotes()[1].startBeat - 0.0625) < 1e-6
+          && std::abs(model.getNotes()[2].startBeat - 0.125) < 1e-6
+          && std::abs(model.getNotes()[2].startBeat + model.getNotes()[2].lengthBeats - 1.0) < 1e-6);
+
+    auto arpNote = [&](int64_t id, int pitch, double beat, double len) {
+        auto n = note(id, pitch, beat);
+        n.lengthBeats = len;
+        return n;
+    };
+    model.setAllNotes({ arpNote(928, 60, 0.0, 3.0), arpNote(929, 64, 0.0, 3.0), arpNote(930, 67, 0.0, 3.0) });
+    check("arpeggiate splits block chord evenly across its span",
+          NoteEditOperations::arpeggiateSelectedChord(model, tracks, undo, true)
+          && std::abs(model.getNotes()[0].startBeat - 0.0) < 1e-6
+          && std::abs(model.getNotes()[0].lengthBeats - 1.0) < 1e-6
+          && std::abs(model.getNotes()[1].startBeat - 1.0) < 1e-6
+          && std::abs(model.getNotes()[2].startBeat - 2.0) < 1e-6);
+
+    tracks.setModeTrackOverrideEnabled(true);
     tracks.getActiveInstrumentTrack()->setLocked(true);
     check("locked instrument clip rejects reharmonization and octave edits",
           !Reharmonizer::prepare(model, tracks, ReharmonizationAlgorithm::ParallelMode).succeeded()

@@ -34,13 +34,15 @@ struct AnalysisResult
 class ModeAnalyzer
 {
 public:
-    static AnalysisResult analyze(const std::vector<NoteEvent>& notes, int topK = 8, double barLengthBeats = 4.0);
+    static AnalysisResult analyze(const std::vector<NoteEvent>& notes, int topK = 8, double barLengthBeats = 4.0,
+                                  const TrackModel* timeline = nullptr);
     // Selected notes use pitch-set inclusion, independently of whole-track profiling.
     static AnalysisResult analyzeSelection(const std::vector<NoteEvent>& notes, int topK = 8);
 
 private:
     static float pearsonCorrelation(const std::vector<float>& vec1, const std::vector<float>& vec2);
-    static std::vector<float> extractFeatures(const std::vector<NoteEvent>& notes, double barLengthBeats = 4.0);
+    static std::vector<float> extractFeatures(const std::vector<NoteEvent>& notes, double barLengthBeats,
+                                              const TrackModel* timeline);
     static float getScalePrior(const juce::String& scaleName);
     static std::vector<float> getScaleProfile(const juce::String& scaleName, const std::vector<int>& intervals);
 };

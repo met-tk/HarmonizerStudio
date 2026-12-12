@@ -74,6 +74,8 @@ public:
     void timeSignaturesChanged() override { repaint(); }
     void tempoChanged() override       { repaint(); }
     void activeClipChanged() override;
+    void projectWillReplace() override;
+    void flushPendingNotePreview();
 
     std::function<void()> onZoomChanged;
     std::function<void(int deltaX)> onScrollRequested;
@@ -83,7 +85,6 @@ public:
 
 private:
     void timerCallback() override;
-    void flushPendingNotePreview();
 
     MidiModel& midiModel;
     TrackModel& trackModel;
@@ -171,6 +172,8 @@ private:
         bool nearRight = false;
     };
     bool findGhostNoteAt(juce::Point<int> pos, GhostNoteHit& outHit) const;
+    friend int runProjectSelfTests();
+    void addSelectedChordsToTrack();
     void showContextMenuForSelectedNotes(juce::Point<int> screenPos);
     void updateSecondaryDominantPlacement(float mouseX);
     bool canPlaceSecondaryDominantAt(double beat) const;
@@ -227,8 +230,16 @@ public:
                 self->updateHorizontalExtent(
                     ((double)std::max(0, scrollX) + self->viewport.getViewWidth())
                         / self->canvas.getPixelsPerBeat());
-                self->viewport.setViewPosition(scrollX, scrollY);
-                self->keyboardViewport.setViewPosition(0, scrollY);
+                self->viewport.setViewPosition(scrollX, std::max(0, scrollY));
+                if (scrollY < 0)
+                {
+                    // Frame a middle-C chord on first use, keeping C4 itself
+                    // visible even in a short split view or at high zoom.
+                    const int rows = (int)(self->viewport.getViewHeight() / self->canvas.getNoteHeight());
+                    self->scrollToPitch(60 + std::clamp((rows - 2) / 2, 0, 5));
+                }
+                if (self->trackModel.getActiveClip() && !self->midiModel.getNotes().empty())
+                    self->revealActiveNotes();
                 self->syncViews();
             }
         });
@@ -236,6 +247,7 @@ public:
 
     void scrollToBeat(double beat);
     void scrollToPitch(int pitch);
+    void revealActiveNotes();
 
     void playheadMoved(double beatPosition) override;
     void playbackStateChanged(bool) override {}
@@ -250,7 +262,7 @@ public:
     void markersChanged() override { updateHorizontalExtent(); }
     void timeSignaturesChanged() override { updateHorizontalExtent(); }
     void tempoChanged() override { updateHorizontalExtent(); }
-    void activeClipChanged() override { updateHorizontalExtent(); }
+    void activeClipChanged() override { updateHorizontalExtent(); revealActiveNotes(); }
     void projectWillReplace() override;
 
     void setFocusedArea(bool focused) { isFocusedArea = focused; repaint(); }

@@ -73,18 +73,28 @@ private:
         void pluginListChanged() override;
         void pluginEditorClosed(int trackId) override;
     private:
+        class HintLabel final : public juce::Label
+        {
+        public:
+            void placeIn(juce::Rectangle<int>& remaining);
+            void paint(juce::Graphics&) override;
+
+        private:
+            juce::TextLayout layout;
+        };
+
         void rebuildDefaultInstrumentCombo();
         AudioEngine& audioEngine;
         juce::Label lblMidiPartOpenTitle;
         juce::ComboBox midiPartOpenCombo;
-        juce::Label lblTip;
+        HintLabel lblTip;
         juce::Label lblPausePlayheadTitle;
         juce::ComboBox pausePlayheadCombo;
-        juce::Label lblPausePlayheadTip;
+        HintLabel lblPausePlayheadTip;
         juce::Label lblDefaultInstTitle;
         juce::ComboBox defaultInstCombo;
         juce::TextButton btnConfigureDefaultInst;
-        juce::Label lblDefaultInstTip;
+        HintLabel lblDefaultInstTip;
     };
     std::unique_ptr<GeneralTab> generalTab;
 
@@ -116,6 +126,7 @@ private:
         juce::TextButton btnResetPaths { "Reset Paths" };
         juce::ListBox pathListBox;
         juce::ListBox pluginListBox;
+        juce::Rectangle<int> pathHeader, pluginHeader;
 
         class PathListModel : public juce::ListBoxModel
         {

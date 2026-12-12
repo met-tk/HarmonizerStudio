@@ -1,3 +1,4 @@
+#include "../core/AppPaths.h"
 #include "VstHostManager.h"
 #include <cmath>
 #include "../core/Localization.h"
@@ -14,8 +15,7 @@ constexpr int maxSupportedBlockSize = 65536;
 // Temporary diagnostic logging to file (release builds have no console)
 void VstHostManager::debugLog(const juce::String& message)
 {
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                   .getChildFile("HarmonizerStudio");
+    auto dir = configDirectory;
     dir.createDirectory();
     dir.getChildFile("load_debug.log").appendText(juce::Time::getCurrentTime().toString(true, true) + "  " + message + "\n");
 }
@@ -179,7 +179,7 @@ void PluginEditorWindow::closeButtonPressed()
 //==============================================================================
 VstHostManager::VstHostManager(juce::File directory)
     : configDirectory(directory == juce::File()
-        ? juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio")
+        ? AppPaths::dataDirectory()
         : directory)
 {
     juce::addDefaultFormatsToManager (formatManager);
@@ -438,7 +438,14 @@ void VstHostManager::startScan(const juce::StringArray& paths, const juce::File&
                 const juce::ScopedLock sl(scanStatusLock);
                 currentScanningPlugin = juce::String(i + 1) + "/" + juce::String(files.size()) + "  " + file.getFileName();
             }
-            juce::TemporaryFile result(".xml");
+            const auto scanDirectory = configDirectory.getChildFile("scan-results");
+            if (scanDirectory.createDirectory().failed())
+            {
+                const juce::ScopedLock sl(scanResultLock);
+                scanFailedFiles.addIfNotAlreadyThere(path);
+                continue;
+            }
+            juce::TemporaryFile result(scanDirectory.getChildFile("result.xml"));
             juce::ChildProcess child;
             const auto command = "\"" + exe.getFullPathName() + "\" --scan-plugin=\"" + path
                 + "\" --result=\"" + result.getFile().getFullPathName() + "\"";
@@ -562,6 +569,7 @@ bool VstHostManager::loadPlugin(int trackId, const juce::PluginDescription& desc
     }
 
     auto replacement = std::make_unique<PluginSlot>();
+    replacement->processMidi.ensureSize(8192);
     replacement->identifier = desc.createIdentifierString();
     replacement->descriptionXml = desc.createXml()->toString();
     replacement->processBuffer.setSize(requiredChannels, (std::max)(2048, samplesPerBlock));
@@ -819,8 +827,8 @@ void VstHostManager::processBlock(int trackId, juce::AudioBuffer<float>& buffer,
         return;
     }
 
-    juce::MidiBuffer combinedMidi;
-    combinedMidi.addEvents(midiMessages, 0, buffer.getNumSamples(), 0);
+    auto& combinedMidi = slot.processMidi;
+    combinedMidi.clear();
 
     {
         const juce::ScopedLock sl(midiLock);
@@ -831,6 +839,8 @@ void VstHostManager::processBlock(int trackId, juce::AudioBuffer<float>& buffer,
         }
     }
 
+    // Pending All Notes Off from a seek must precede any new note at sample zero.
+    combinedMidi.addEvents(midiMessages, 0, buffer.getNumSamples(), 0);
     if (buffer.getNumChannels() >= requiredChannels)
     {
         instance.processBlock(buffer, combinedMidi);

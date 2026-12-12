@@ -7,11 +7,19 @@
 #include "../audio/AudioEngine.h"
 #include "../ui/PianoRollComponent.h"
 #include "../ui/TrackArrangerComponent.h"
+#include "../ui/ArrangerHitTest.h"
+#include "../ui/MainComponent.h"
+#include "../ui/EventEditors.h"
+#include "TrackAnalysis.h"
+#include "MidiRoundTripSelfTests.h"
+#include "TimelineAnalysisSelfTests.h"
+#include "AppPaths.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <thread>
 
 namespace Harmonizer
 {
@@ -24,7 +32,7 @@ inline int runProjectSelfTests()
         juce::File make(const juce::String& extension)
         {
             auto file = juce::File::getSpecialLocation(juce::File::tempDirectory)
-                            .getNonexistentChildFile("harmonizer-project-test", extension, false);
+                            .getChildFile("harmonizer-project-" + juce::Uuid().toString() + extension);
             files.push_back(file);
             return file;
         }
@@ -34,6 +42,16 @@ inline int runProjectSelfTests()
                 file.deleteFile();
         }
     } temporaryFiles;
+
+    // Never initialise GUI settings or a plug-in registry against the user's profile.
+    const auto isolatedDirectory = temporaryFiles.make(".settings");
+    if (isolatedDirectory.createDirectory().failed()) return 1;
+    struct ScopedSettingsCleanup
+    {
+        juce::File directory;
+        ~ScopedSettingsCleanup() { directory.deleteRecursively(); }
+    } settingsCleanup { isolatedDirectory };
+    const AppPaths::ScopedTestDirectory isolate(isolatedDirectory);
 
     const auto logFile = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
                              .getSiblingFile("project_tests.log");
@@ -45,6 +63,326 @@ inline int runProjectSelfTests()
         if (!passed) ++failures;
     };
     auto approx = [](double a, double b) { return std::abs(a - b) < 0.0001; };
+
+    {
+        MidiModel m;
+        TrackModel t;
+        const auto clean = ProjectFile::contentDigest(m, t);
+        m.setLoopEnabled(true);
+        m.resetToDefaults();
+        check("new projects export the full timeline unless loop is explicitly enabled",
+              !m.isLoopEnabled() && clean.isNotEmpty() && ProjectFile::contentDigest(m, t) == clean);
+        auto* instrument = t.getActiveInstrumentTrack();
+        instrument->setPan(0.25f);
+        check("unsaved mixer changes are detected outside the note undo stack",
+              ProjectFile::contentDigest(m, t) != clean);
+        instrument->setPan(0.0f);
+        auto* clip = t.getActiveClip();
+        clip->notes = { { 1001, 60, 0.0, 1.0, 0.8f } };
+        m.setAllNotes(clip->notes);
+        const auto edited = ProjectFile::contentDigest(m, t);
+        m.selectAll();
+        clip->isSelected = true;
+        t.setPianoRollTrackVisible(t.getActiveTrackId(), true);
+        check("selection and view changes do not dirty an unchanged project",
+              edited != clean && ProjectFile::contentDigest(m, t) == edited);
+        m.getNotes().front().pitch = 61;
+        check("pending editor edits are protected before the clip mirror is published",
+              ProjectFile::contentDigest(m, t) != edited);
+        m.getNotes().clear();
+        check("pending deletion of the last note is detected before publication",
+              ProjectFile::contentDigest(m, t) != edited);
+        m.setAllNotes(clip->notes);
+        instrument->setAssignedVstState(juce::MemoryBlock("patch", 5));
+        check("a plug-in-only edit participates in the save guard", ProjectFile::contentDigest(m, t) != edited);
+    }
+
+    {
+        // Only the user's answers are simulated. The real menu, model, undo
+        // manager, save, re-open and shutdown guard run without an audio device.
+        struct TestEditor final : MainComponent
+        {
+            TestEditor() : MainComponent(false) {}
+            int answer = 0, prompts = 0, errors = 0;
+            juce::File target;
+            int askToSaveChanges(const juce::String&) override { ++prompts; return answer; }
+            juce::File chooseProjectSaveFile() override { return target; }
+            void showSaveFailure() override { ++errors; }
+        };
+        auto editor = std::make_unique<TestEditor>();
+        auto& ui = *editor;
+        const auto edit = [&]() {
+            auto& t = ui.trackModel;
+            const std::vector<NoteEvent> notes { { 451, 60 }, { 452, 64 }, { 453, 67 }, { 454, 71 } };
+            return UndoActionHelper::performAtomic(&ui.undoManager, new ModifyClipNotesUndoAction(
+                ui.midiModel, t, t.getActiveTrackId(), t.getActiveClipId(), {}, notes), "Add Cmaj7");
+        };
+        check("clean startup does not prompt on quit", ui.confirmProjectReplacement() && ui.prompts == 0);
+        const bool edited = edit();
+        const auto intact = [&]() {
+            return ui.midiModel.getNotes().size() == 4 && ui.trackModel.getActiveClip()
+                && ui.trackModel.getActiveClip()->notes.size() == 4 && ui.undoManager.canUndo()
+                && ui.currentProjectFile == juce::File() && ui.hasProjectChanges();
+        };
+        ui.newProject();
+        check("cancel New or Quit keeps the unsaved score and history",
+              edited && ui.prompts == 1 && intact() && !ui.confirmProjectReplacement() && intact());
+        ui.answer = 1;
+        ui.newProject();
+        check("cancel Save As aborts document replacement", intact() && ui.errors == 0);
+        const auto blocker = temporaryFiles.make(".file");
+        blocker.replaceWithText("not a directory");
+        ui.target = blocker.getChildFile("cannot-write.reharm");
+        ui.newProject();
+        check("save failure does not replace the project or clear history",
+              intact() && ui.errors == 1 && blocker.loadFileAsString() == "not a directory");
+        const bool backToClean = ui.undoManager.undo() && !ui.hasProjectChanges();
+        check("undo back to saved content clears dirty status, redo restores it",
+              backToClean && ui.undoManager.redo() && intact());
+        ui.target = temporaryFiles.make(".reharm");
+        ui.newProject();
+        MidiModel reopened;
+        TrackModel reopenedTracks;
+        check("saving before New writes the previous score before clearing the editor",
+              ui.target.existsAsFile() && !ui.undoManager.canUndo() && !ui.hasProjectChanges()
+              && ui.midiModel.getNotes().empty() && ProjectFile::loadProject(reopened, ui.target, &reopenedTracks)
+              && reopened.getNotes().size() == 4 && reopenedTracks.getActiveClip()->notes.size() == 4);
+        edit();
+        ui.answer = 0;
+        ui.openProjectFile(ui.target);
+        check("cancel opening another project preserves the active document", intact());
+        ui.filesDropped({ ui.target.getFullPathName() }, 0, 0);
+        check("a dropped project uses the same replacement guard", intact());
+        ui.answer = 2;
+        ui.newProject();
+        check("explicit discard starts a clean project", !ui.hasProjectChanges()
+              && ui.midiModel.getNotes().empty() && !ui.undoManager.canUndo());
+
+        edit();
+        ui.midiModel.selectAll();
+        auto* active = ui.trackModel.getActiveInstrumentTrack();
+        active->setLocked(true);
+        ui.setActiveFocusArea(MainComponent::FocusArea::KeyEditor);
+        ui.midiModel.deleteSelectedNotes(&ui.undoManager, &ui.trackModel);
+        ui.midiModel.duplicateSelectedNotes(&ui.undoManager, 0, 16, &ui.trackModel);
+        ui.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey));
+        check("locked notes reject shortcuts, delete and duplicate without changing the undo stack",
+              ui.midiModel.getNotes().size() == 4 && ui.trackModel.getActiveClip()->notes.size() == 4
+              && ui.undoManager.undo() && ui.midiModel.getNotes().empty()
+              && ui.undoManager.redo() && ui.midiModel.getNotes().size() == 4);
+        active->setLocked(false);
+        ui.midiModel.getNotes()[0].pitch = 68;
+        const auto pending = temporaryFiles.make(".reharm");
+        const bool pitched = ui.writeProjectFile(pending)
+            && ProjectFile::loadProject(reopened, pending, &reopenedTracks)
+            && !reopened.getNotes().empty() && reopened.getNotes()[0].pitch == 68
+            && reopenedTracks.getActiveClip()->notes[0].pitch == 68;
+        ui.midiModel.getNotes().clear();
+        const bool cleared = ui.hasProjectChanges() && ui.writeProjectFile(pending)
+            && !ui.hasProjectChanges() && ProjectFile::loadProject(reopened, pending, &reopenedTracks)
+            && reopenedTracks.getActiveClip()->notes.empty() && reopened.getNotes().empty();
+        check("saving during pending edits writes both the active clip and editor including all-deleted",
+              pitched && cleared);
+
+        ui.newProject();
+        auto* chordTrack = ui.trackModel.getChordTrack();
+        chordTrack->getChords().clear();
+        ui.midiModel.setAllNotes({ { 41, 62, 1, 1, 0.8f, true }, { 42, 65, 1, 1, 0.8f, true },
+                                   { 43, 69, 1, 1, 0.8f, true } });
+        chordTrack->setLocked(true);
+        ui.pianoRoll->getCanvas().addSelectedChordsToTrack();
+        check("right-click chord insertion respects the destination lock",
+              chordTrack->getChords().empty() && !ui.undoManager.canUndo());
+        chordTrack->setLocked(false);
+        ui.pianoRoll->getCanvas().addSelectedChordsToTrack();
+        check("adding a selected Dm writes the recognized root and undoes in one step",
+              chordTrack->getChords().size() == 1 && chordTrack->getChords()[0].chordName == "Dm"
+              && chordTrack->getChords()[0].root == 2 && ui.undoManager.undo() && chordTrack->getChords().empty()
+              && ui.undoManager.redo() && chordTrack->getChords().size() == 1);
+    }
+
+    {
+        bool preserved = true, noDuplicates = true;
+        for (auto name : { "Cmaj13#11", "Db7/Ab", "D7(b9)/F#", "F#7/A#", "Bb6/9/D", "Gm(add9)",
+                           "Cmaj7(#11)", "E7(9,13)/G#", "C7alt", "Cm(maj7)", "C6/9", "Fmaj9", "Cmaj7" })
+        {
+            ChordEvent c { 1, 0, 4, 0, name, "V/V" };
+            juce::String symbol, roman;
+            ChordEditorDialog dialog(c, [&](const auto& n, const auto& r) { symbol = n; roman = r; });
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(2);
+            dialog.btnOk.onClick();
+            preserved &= symbol == name && roman == "V/V" && !c.setSymbol(symbol, roman);
+            dialog.updatePreview();
+            noDuplicates &= dialog.lblPreview.getText() == name;
+        }
+        check("opening and confirming chord blocks preserves authored names and Roman analysis", preserved);
+        check("extensions, alterations, 6/9 and slash spellings round-trip through editor controls", noDuplicates);
+        const auto key = ScaleDefinitions::computeLayout(7, "Ionian (Natural Major)");
+        ChordEvent c { 1, 0, 4, 1, "Db7/Ab", "V/V" };
+        ChordEditorDialog dialog(c, [&](const auto& n, const auto& r) { c.setSymbol(n, r); }, key);
+        dialog.bassInversionCombo.setSelectedId(6 + 4, juce::sendNotificationSync);
+        check("changing just the bass keeps the existing root spelling and quality",
+              dialog.lblPreview.getText() == "Db7/E");
+        dialog.rootCombo.setSelectedId(3, juce::sendNotificationSync);
+        dialog.bassInversionCombo.setSelectedId(1, juce::sendNotificationSync);
+        dialog.btnOk.onClick();
+        check("an edited D7 in G uses the local key and updates the stored root",
+              c.chordName == "D7" && c.root == 2 && c.romanNumeral == "V7");
+        dialog.romanEditor.setText("V/V", false);
+        dialog.btnOk.onClick();
+        check("manual Roman edits leave the stored chord name and root intact",
+              c.chordName == "D7" && c.root == 2 && c.romanNumeral == "V/V");
+    }
+
+    {
+        // Observe the actual MIDI gate positions, independent of a synth's ADSR release.
+        auto gates = [](bool multi, int rate, int block, double start, double length,
+                        double loopStart, double loopEnd, int renderSamples) {
+            MidiModel m;
+            TrackModel t;
+            m.setLoopRange(loopStart, loopEnd);
+            m.setLoopEnabled(true);
+            m.setAllNotes({ { 1, 60, start, length, 0.8f } });
+            t.syncActiveClipNotes(m.getNotes());
+            AudioEngine engine(m, false);
+            engine.currentSampleRate.store((double)rate);
+            if (multi) engine.setTrackModel(&t);
+            juce::AudioBuffer<float> buffer(2, block);
+            std::vector<int> events;
+            for (int first = 0; first < renderSamples; first += block)
+            {
+                juce::MidiBuffer fallback;
+                auto& midi = multi ? engine.findTrackRuntime(t.getActiveTrackId())->midi : fallback;
+                midi.clear();
+                engine.processSequencerBlock(std::min(block, renderSamples - first), fallback,
+                                              buffer.getArrayOfWritePointers(), 2, buffer);
+                for (auto event : midi)
+                    events.push_back((event.getMessage().isNoteOn() ? 1 : -1) * (first + event.samplePosition));
+            }
+            return events;
+        };
+        bool longGates = true, wraps = true, beforeLoop = true, shortNotes = true;
+        for (bool multi : { false, true })
+            for (int rate : { 44100, 48000 })
+                for (int block : { 64, 128, 256, 512, 1024 })
+                {
+                    longGates &= gates(multi, rate, block, 0, 2, 0, 16, rate + 2)
+                        == std::vector<int>{ 0, -rate };
+                    beforeLoop &= gates(multi, rate, block, 0, 2, 1, 4, rate + 2)
+                        == std::vector<int>{ 0, -rate };
+                    wraps &= gates(multi, rate, block, 1, 1, 1, 3, 2 * rate + 2)
+                        == std::vector<int>{ rate / 2, -rate, rate * 3 / 2, -2 * rate };
+                    shortNotes &= gates(multi, rate, block, 0.005, 0.005, 0, 16, 512)
+                        == std::vector<int>{ rate / 400, -rate / 200 };
+                }
+        check("loop head gates last two beats at both sample rates and five buffer sizes", longGates);
+        check("sustains before a non-zero loop are not mistaken for a wrap", beforeLoop);
+        check("second pass triggers exactly one on and one off per gate", wraps);
+        check("a short note can start and end in the same audio block", shortNotes);
+        const auto cut = gates(true, 48000, 512, 0.015, 1.0, 0.0, 0.02, 1100);
+        check("notes starting just before wrap are cut at the boundary without stale offs",
+              cut == std::vector<int>{ 360, -480, 840, -960 });
+        const auto repeated = gates(false, 48000, 1024, 0.0, 0.002, 0.0, 0.005, 480);
+        check("several complete loops fit into one device buffer",
+              repeated == std::vector<int>{ 0, -48, 120, -168, 240, -288, 360, -408 });
+    }
+
+    {
+        MidiModel m;
+        TrackModel t;
+        m.setAllNotes({ { 1, 60, 0.0,    0.010, 0.8f, false, false, 2 },
+                        { 2, 60, 0.0025, 0.010, 0.8f, false, false, 10 },
+                        { 3, 60, 0.005,  0.010, 0.8f, false, false, 2 } });
+        t.syncActiveClipNotes(m.getNotes());
+        AudioEngine engine(m, false);
+        engine.currentSampleRate.store(48000);
+        engine.setTrackModel(&t);
+        juce::AudioBuffer<float> scratch(2, 512);
+        juce::MidiBuffer fallback;
+        auto& midi = engine.findTrackRuntime(t.getActiveTrackId())->midi;
+        auto render = [&] {
+            midi.clear();
+            engine.processSequencerBlock(512, fallback, scratch.getArrayOfWritePointers(), 2, scratch);
+        };
+        render();
+        std::vector<std::pair<int, int>> gates;
+        for (auto event : midi)
+        {
+            const auto message = event.getMessage();
+            gates.emplace_back(event.samplePosition, message.getChannel() * (message.isNoteOn() ? 1 : -1));
+        }
+        check("retrigger cancels only the earlier gate on the same channel, before the new attack",
+              gates == std::vector<std::pair<int, int>>{ { 0, 2 }, { 60, 10 }, { 120, -2 },
+                                                          { 120, 2 }, { 300, -10 }, { 360, -2 } });
+        engine.setPlayheadBeat(0);
+        t.syncActiveClipNotes({ { 4, 64, 0.0, 4.25, 0.75f } });
+        auto* tempo = t.addTrack("Ramp", TrackType::Tempo);
+        tempo->getTempoEvents() = { { 20, 0, 120, TempoTransitionType::Ramp }, { 21, 4, 60 } };
+        t.triggerTempoChanged();
+        const auto target = (int)std::floor((4.0 * std::log(2.0) + 0.25) * 48000.0);
+        std::vector<int> releases;
+        for (int pos = 0; pos <= target + 512; pos += 512)
+        {
+            render();
+            for (auto event : midi)
+                if (event.getMessage().isNoteOff()) releases.push_back(pos + event.samplePosition);
+        }
+        check("note ends at the integrated sample across a tempo ramp and a fixed section",
+              releases == std::vector<int>{ target });
+    }
+
+    {
+        MidiModel m;
+        TrackModel t;
+        const int id = t.getActiveTrackId();
+        t.syncActiveClipNotes({ { 1, 60, 0, 8, 0.75f } });
+        AudioEngine engine(m, false);
+        engine.setTrackModel(&t);
+        engine.audioDeviceAboutToStart(nullptr);
+        engine.play();
+        juce::AudioBuffer<float> output(2, 128);
+        auto render = [&] {
+            engine.audioDeviceIOCallbackWithContext(nullptr, 0, output.getArrayOfWritePointers(), 2, 128, {});
+        };
+        render();
+        const auto before = engine.getPlayheadBeat();
+        juce::WaitableEvent published;
+        std::thread controls;
+        bool independent = false;
+        {
+            // Simulate a busy renderer. The timeout prevents a regression
+            // from deadlocking the test. No callback deadline is assumed.
+            const juce::ScopedLock renderInProgress(engine.trackRuntimeLock);
+            controls = std::thread([&] {
+                engine.setTrackVolume(id, 0.75f);
+                engine.setTrackPan(id, -1.0f);
+                published.signal();
+            });
+            independent = published.wait(2000);
+        }
+        controls.join();
+        render();
+        check("track controls publish during render and pan the next block without losing the sustained voice",
+              independent && engine.getPlayheadBeat() > before && output.getMagnitude(0, 0, 128) > 0.001f
+              && output.getMagnitude(1, 0, 128) == 0.0f);
+        engine.setTrackVolume(id, 0.0f);
+        render();
+        const bool silent = output.getMagnitude(0, 128) == 0.0f;
+        engine.setTrackVolume(id, 1.0f);
+        engine.setTrackPan(id, 1.0f);
+        render();
+        check("fader silence and the opposite pan leave note scheduling intact",
+              silent && output.getMagnitude(1, 0, 128) > 0.001f && output.getMagnitude(0, 0, 128) == 0.0f);
+        t.getActiveInstrumentTrack()->setMuted(true);
+        t.triggerTracksChanged();
+        render();
+        const bool muted = output.getMagnitude(0, 128) == 0.0f;
+        t.getActiveInstrumentTrack()->setMuted(false);
+        t.triggerTracksChanged();
+        render();
+        check("non-structural track updates apply mute without discarding the current voice",
+              muted && output.getMagnitude(0, 128) > 0.001f);
+    }
 
     {
         MidiModel clickMidi;
@@ -86,6 +424,12 @@ inline int runProjectSelfTests()
               threeFourAccent > threeFourRegular * 1.25
               && fiveEightAccent > fiveEightRegular * 1.25
               && fiveEightRegular > 0.1);
+        clickTracks.setDefaultTimeSignature(3, 4);
+        clickTracks.getTimeSignatureTrack()->getTimeSignatures().clear();
+        clickTracks.triggerTimeSignaturesChanged();
+        clickEngine.setMetronomeSound(MetronomeSound::Classic, false);
+        check("metronome uses the same default meter as the ruler without explicit events",
+              render(3.0) > render(4.0) * 1.25 && clickTracks.getBarAtBeat(3).startBeat == 3);
         clickEngine.stop();
         clickEngine.setTrackModel(nullptr);
     }
@@ -295,6 +639,50 @@ inline int runProjectSelfTests()
             writer->writeFromAudioSampleBuffer(samples, 0, samples.getNumSamples());
         }
     }
+    {
+        // Longer than the streaming buffer. The loop starts away from zero
+        // and crosses from the pinned samples into the sequential reader.
+        auto streamedFile = temporaryFiles.make(".wav");
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> out = streamedFile.createOutputStream();
+        auto writer = wav.createWriterFor(out, juce::AudioFormatWriterOptions{}.withSampleRate(44100)
+            .withNumChannels(1).withBitsPerSample(16));
+        juce::AudioBuffer<float> input(1, 44100);
+        for (int i = 0; i < 44100; ++i)
+            input.setSample(0, i, i >= 13230 && i < 26460 ? 0.28f : 0.65f);
+        bool continuous = writer && writer->writeFromAudioSampleBuffer(input, 0, 44100);
+        writer.reset();
+        MidiModel streamedModel;
+        TrackModel streamedTracks;
+        const int id = streamedTracks.addTrack("Stream", TrackType::Audio)->getId();
+        continuous &= streamedTracks.importAudioClip(id, streamedFile, 0, 120);
+        streamedModel.setLoopRange(0.6, 1.2);
+        streamedModel.setLoopEnabled(true);
+        AudioEngine engine(streamedModel, false);
+        engine.setTrackModel(&streamedTracks);
+        engine.audioDeviceAboutToStart(nullptr);
+        engine.setPlayheadBeat(0.6);
+        engine.play();
+        juce::AudioBuffer<float> buffer(2, 441);
+        auto render = [&] {
+            engine.audioDeviceIOCallbackWithContext(nullptr, 0, buffer.getArrayOfWritePointers(), 2, 441, {});
+            return buffer.getRMSLevel(0, 30, 380);
+        };
+        for (int i = 0; i < 90; ++i)
+        {
+            continuous &= std::abs(render() - 0.28f) < 0.0001f;
+            juce::Thread::sleep(3);
+        }
+        check("streamed audio loops across the cached head with no missing first block", continuous);
+        engine.pause();
+        streamedModel.setLoopEnabled(false);
+        engine.setPlayheadBeat(0);
+        engine.play();
+        check("immediate return to the clip start after a nonzero loop plays its first block",
+              std::abs(render() - 0.65f) < 0.0001f);
+        engine.stop();
+    }
+
     auto* audioTrack = tracks.addTrack("Imported Audio", TrackType::Audio);
     audioTrack->setVolume(0.6f);
     audioTrack->setPan(0.3f);
@@ -556,6 +944,33 @@ inline int runProjectSelfTests()
         }
         check("audio playback and track pan", prepared && rightLevel > 1.0
               && leftLevel > 0.1 && rightLevel > leftLevel * 1.5);
+        offlineEngine.setPlayheadBeat(0.0);
+        offlineModel.setLoopRange(0, 0.02); // Exactly 441 source-time frames at 44.1 kHz.
+        offlineModel.setLoopEnabled(true);
+        std::vector<float> firstPass;
+        bool repeats = true;
+        for (int pass = 0; pass < 6; ++pass)
+        {
+            offlineEngine.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 2, 441, context);
+            if (pass == 0) firstPass.assign(left, left + 441);
+            else
+                for (int sample = 0; sample < 441; ++sample)
+                    repeats &= std::abs(firstPass[(size_t)sample] - left[sample]) < 1.0e-5f;
+        }
+        check("short audio loops seek at every wrap despite sample-rate conversion",
+              repeats && juce::FloatVectorOperations::findMaximum(left, 441) > 0.01f);
+        const auto pauseTime = juce::Time::getMillisecondCounterHiRes();
+        offlineEngine.pause();
+        const double pauseMs = juce::Time::getMillisecondCounterHiRes() - pauseTime;
+        offlineEngine.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 2, 512, context);
+        check("pausing an audio clip neither waits for a future callback nor leaks sound",
+              pauseMs < 500.0 && juce::FloatVectorOperations::findMaximum(left, 512) == 0.0f);
+        offlineModel.setLoopEnabled(false);
+        offlineEngine.setPlayheadBeat(0.12);
+        offlineEngine.play();
+        offlineEngine.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 2, 512, context);
+        check("audio seeks to the correct source position after a paused loop",
+              juce::FloatVectorOperations::findMaximum(left, 512) > 0.1f);
         offlineAudio->setMuted(true);
         offlineTracks.triggerTracksChanged();
         offlineEngine.audioDeviceIOCallbackWithContext(nullptr, 0, outputs, 2, 512, context);
@@ -686,6 +1101,35 @@ inline int runProjectSelfTests()
     check("MIDI channels pair note offs independently", channelImported && imported.getNotes().size() == 2
           && approx(imported.getNotes()[0].lengthBeats, 0.5)
           && approx(imported.getNotes()[1].lengthBeats, 0.75));
+
+    {
+        bool preserved = true, reversible = true;
+        for (int kind = 0; kind < 7; ++kind)
+        {
+            MidiModel m;
+            TrackModel t;
+            juce::UndoManager history;
+            auto* original = t.getActiveInstrumentTrack();
+            const int id = original->getId();
+            if (kind == 1) original->setName("Personal Rhodes");
+            if (kind == 2) original->setLocked(true);
+            if (kind == 3) original->setVolume(0.35f);
+            if (kind == 4) original->setAssignedVstState(juce::MemoryBlock("patch", 5));
+            if (kind == 5) original->setAssignedVstIdentifier("custom");
+            if (kind == 6) t.getActiveClip()->name = "My part";
+            const auto before = ProjectFile::contentDigest(m, t);
+            const auto startId = t.getActiveClipId();
+            const bool ok = ProjectFile::importMidi(m, channelFile, &t, &history);
+            const auto after = ProjectFile::contentDigest(m, t);
+            preserved &= ok && m.getNotes().size() == 2 && t.getActiveTrackId() != id
+                && (kind == 0 ? t.getTrackById(id) == nullptr : t.getTrackById(id) == original);
+            reversible &= history.undo() && !history.canUndo() && t.getActiveTrackId() == id
+                && t.getActiveClipId() == startId && ProjectFile::contentDigest(m, t) == before
+                && history.redo() && ProjectFile::contentDigest(m, t) == after;
+        }
+        check("MIDI import removes only a pristine factory placeholder", preserved);
+        check("menu MIDI import is one reversible transaction with active clip restored", reversible);
+    }
 
     {
         MidiModel droppedModel;
@@ -901,6 +1345,51 @@ inline int runProjectSelfTests()
         check("erase tool first focuses a dimmed note without deleting it",
               partTracks.getActiveClipId() == firstPartId
               && partTrack->getClips()[0].notes.size() == 1 && !partUndo.canUndo());
+
+        auto clickBoundary = [&] {
+            const juce::Point<float> p(190.0f + 16.0f * arranger.getPixelsPerBeat(), 24.0f + instrumentRow * 44.0f + 22.0f);
+            const auto now = juce::Time::getCurrentTime();
+            const juce::MouseEvent e(juce::Desktop::getInstance().getMainMouseSource(),
+                p, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier),
+                1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &arranger, &arranger, now, p, now, 1, false);
+            arranger.mouseDown(e);
+            arranger.mouseUp(e);
+        };
+        partMidi.setCurrentTool(ToolType::Erase);
+        clickBoundary();
+        check("one eraser click on a shared arranger edge removes only the right part and supports undo",
+              partTrack->getClips().size() == 1 && partTrack->getClips()[0].id == firstPartId
+              && partUndo.undo() && partTrack->getClips().size() == 2 && partTrack->getClips()[1].id == secondPart.id);
+        partMidi.setCurrentTool(ToolType::Mute);
+        clickBoundary();
+        check("mute at the same boundary targets only the right part and can be undone",
+              partTrack->getClips().size() == 2 && !partTrack->getClips()[0].isMuted
+              && partTrack->getClips()[1].isMuted && partUndo.undo() && !partTrack->getClips()[1].isMuted);
+        partTrack->setLocked(true);
+        partMidi.setCurrentTool(ToolType::Erase);
+        clickBoundary();
+        check("locked arranger parts are unchanged by erasing a boundary",
+              partTrack->getClips().size() == 2 && !partUndo.canUndo());
+        partTrack->setLocked(false);
+        partTrack->getClips().clear();
+        partTracks.triggerTracksChanged();
+        const auto beforeDraw = ProjectFile::contentDigest(partMidi, partTracks);
+        auto drawWithoutPart = [&](ToolType tool, int modifiers, int clicks) {
+            partMidi.setCurrentTool(tool);
+            const juce::Point<float> p(canvas.beatToX(1.0), canvas.pitchToY(60) + canvas.getNoteHeight() * 0.5f);
+            const auto now = juce::Time::getCurrentTime();
+            const juce::MouseEvent e(juce::Desktop::getInstance().getMainMouseSource(), p,
+                juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | modifiers),
+                1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &canvas, &canvas, now, p, now, clicks, false);
+            canvas.mouseDown(e);
+            canvas.mouseUp(e);
+            return !partTracks.getActiveClip() && partMidi.getNotes().empty() && !partUndo.canUndo()
+                && beforeDraw == ProjectFile::contentDigest(partMidi, partTracks);
+        };
+        check("draw, Alt-click and double-click never create unsavable notes on an empty track",
+              drawWithoutPart(ToolType::Draw, 0, 1)
+              && drawWithoutPart(ToolType::Select, juce::ModifierKeys::altModifier, 1)
+              && drawWithoutPart(ToolType::Select, 0, 2));
     }
 
     {
@@ -934,6 +1423,90 @@ inline int runProjectSelfTests()
         previewAudio.pause();
         check("piano-roll preview batches snapshots and flushes on Play and mouse release",
               stoppedPreviewDeferred && playStartsWithLatestNote && releaseFlushesPreview);
+    }
+
+    {
+        auto legacy = temporaryFiles.make(".reharm");
+        legacy.replaceWithText(R"({"version":3,"tracks":[
+            {"id":20,"type":3,"timeSignatures":[{"id":101,"startBeat":0}]},
+            {"id":21,"type":6,"tempoEvents":[{"id":102,"startBeat":0,"type":1},{"id":103,"startBeat":4,"bpm":90}]}
+        ]})");
+        MidiModel m;
+        TrackModel t;
+        check("missing legacy meter and ramp values retain valid 4/4 and 120 BPM defaults",
+              ProjectFile::loadProject(m, legacy, &t)
+              && t.getTimeSignatureTrack() && !t.getTimeSignatureTrack()->getTimeSignatures().empty()
+              && t.getTimeSignatureTrack()->getTimeSignatures().front().numerator == 4
+              && t.getTimeSignatureTrack()->getTimeSignatures().front().denominator == 4
+              && t.getTempoTrack() && !t.getTempoTrack()->getTempoEvents().empty()
+              && t.getTempoTrack()->getTempoEvents().front().bpm == 120
+              && approx(t.getTempoAtBeat(2), 105));
+    }
+
+    {
+        std::vector<TempoEvent> points { { 1, 3.75, 128 }, { 2, 4, 90 }, { 3, 4.25, 110 } };
+        const int index = ArrangerHitTest::tempo(points, 4.05);
+        check("a tempo popup targets only the closest node even after reordering",
+              index == 1 && [&] {
+                  const auto id = points[(size_t)index].id;
+                  std::swap(points[0], points[1]);
+                  return ArrangerHitTest::eraseOne(points, id) && points.size() == 2
+                      && points[0].id == 1 && points[1].id == 3
+                      && !ArrangerHitTest::eraseOne(points, id);
+              }());
+        std::vector<TimeSignatureEvent> signatures { { 11, 0, 16, 4, 4 }, { 12, 4, 16, 3, 4 } };
+        check("an overlapping meter change wins at its left edge, with no hit on the final right edge",
+              ArrangerHitTest::block(signatures, 4) == 1 && ArrangerHitTest::block(signatures, 20) == -1
+              && ArrangerHitTest::eraseOne(signatures, 12) && signatures.size() == 1 && signatures.front().id == 11);
+        std::vector<MarkerEvent> markers { { "second", 2, 6 }, { "first", 0, 4 }, { "third", 7, 4 } };
+        const ArrangerHitTest::MarkerLayout layout(markers);
+        const auto* upper = layout.hit(3, 8, 44);
+        const auto* lower = layout.hit(3, 30, 44);
+        check("stacked markers are picked by visible row and painting leaves stored order alone",
+              upper && lower && upper->id == "first" && lower->id == "second"
+              && markers[0].id == "second" && layout.counts == std::vector<int> { 2, 2, 2 }
+              && ArrangerHitTest::eraseOne(markers, lower->id)
+              && markers.size() == 2 && markers[0].id == "first" && markers[1].id == "third");
+        const ArrangerHitTest::MarkerLayout crowded({ { "a", 0, 4 }, { "b", 1, 4 }, { "c", 2, 4 } });
+        check("compact tracks keep every marker layer within the clickable lane",
+              crowded.slot(2, 26).getEnd() <= 26 && crowded.hit(3, 18, 26)
+              && crowded.hit(3, 18, 26)->id == "c");
+        markers[1].id = markers[0].id;
+        check("a stale or ambiguous popup identifier never bulk deletes events",
+              !ArrangerHitTest::eraseOne(markers, juce::String("first")) && markers.size() == 2);
+    }
+
+    {
+        TrackModel t;
+        auto* track = t.getActiveInstrumentTrack();
+        auto& parts = track->getClips();
+        const int id = track->getId();
+        juce::UndoManager undo;
+        MidiClip first, second;
+        first.id = 11;
+        first.isMuted = true;
+        first.lengthBeats = 0.25;
+        first.notes = { { 1, 60, 0, 0.25, 0.8f } };
+        second.id = 12;
+        second.startBeat = second.lengthBeats = 0.25;
+        second.notes = { { 2, 64, 0.25, 0.25, 0.8f } };
+        parts = { first, second };
+        check("mixed merge preserves audible notes, short part boundaries and undo",
+              t.mergeClips(id, {11, 12}, &undo) && parts.size() == 1 && !parts.front().isMuted
+              && parts.front().lengthBeats == 0.5 && parts.front().notes.size() == 2
+              && parts.front().notes[0].isMuted && !parts.front().notes[1].isMuted
+              && t.getPlaybackSnapshot()->size() == 1 && t.getPlaybackSnapshot()->front().pitch == 64
+              && undo.undo() && parts.size() == 2 && parts[0].isMuted && !parts[0].notes[0].isMuted);
+        first.midiEvents.push_back(juce::MidiMessage::controllerEvent(2, 64, 127));
+        parts = { first, second };
+        check("mixed merge refuses to revive muted pedal data and keeps both source parts",
+              !t.mergeClips(id, {11, 12}, &undo) && !undo.canUndo() && parts.size() == 2
+              && parts.front().isMuted && parts.front().midiEvents.size() == 1);
+        parts[1].isMuted = true;
+        check("all-muted merge retains clip mute, original note flags and passive messages",
+              t.mergeClips(id, {11, 12}, &undo) && parts.size() == 1 && parts.front().isMuted
+              && !parts.front().notes[0].isMuted && parts.front().midiEvents.size() == 1
+              && t.getPlaybackSnapshot()->empty() && undo.undo() && parts.size() == 2 && parts[1].isMuted);
     }
 
     TrackModel folderTracks;
@@ -982,6 +1555,67 @@ inline int runProjectSelfTests()
           && missingAudioTrack != nullptr && missingAudioTrack->getAudioClips().size() == 1
           && missingAudioTrack->getAudioClips().front().sourcePath == sampleFile.getFullPathName());
 
+    {
+        MidiModel dragModel;
+        TrackModel dragTracks;
+        auto* dragClip = dragTracks.getActiveClip();
+        dragClip->startBeat = 8.0;
+        dragClip->lengthBeats = 8.0;
+        auto makeSelNote = [](int64_t id, int pitch, double start) {
+            NoteEvent n;
+            n.id = id;
+            n.pitch = pitch;
+            n.startBeat = start;
+            n.lengthBeats = 1.0;
+            n.velocity = 0.8f;
+            n.isSelected = true;
+            return n;
+        };
+        dragClip->notes = {
+            makeSelNote(8001, 60, 8.0),
+            makeSelNote(8002, 64, 8.0),
+            makeSelNote(8003, 67, 9.0)
+        };
+        dragModel.setAllNotes(dragClip->notes, false);
+
+        auto dragFile = temporaryFiles.make(".mid");
+        const bool exportedDrag = ProjectFile::exportSelectionOrActiveClipMidi(
+            dragModel, &dragTracks, dragFile);
+
+        MidiModel reimportedDragModel;
+        TrackModel reimportedDragTracks;
+        const bool importedDrag = exportedDrag && ProjectFile::importMidi(
+            reimportedDragModel, dragFile, &reimportedDragTracks);
+        const auto& importedNotes = reimportedDragModel.getNotes();
+        double minImportedBeat = 1e9;
+        double maxImportedBeat = -1e9;
+        for (const auto& n : importedNotes)
+        {
+            minImportedBeat = std::min(minImportedBeat, n.startBeat);
+            maxImportedBeat = std::max(maxImportedBeat, n.startBeat);
+        }
+        check("selection drag-export MIDI aligns first note to beat zero and preserves notes",
+              exportedDrag && importedDrag && importedNotes.size() == 3
+              && approx(minImportedBeat, 0.0) && approx(maxImportedBeat, 1.0));
+        juce::MemoryBlock prior, after;
+        dragFile.loadFileAsData(prior);
+        dragModel.getNotes()[0].isMuted = true;
+        dragModel.getNotes()[1].isSelected = dragModel.getNotes()[2].isSelected = false;
+        const bool rejected = !ProjectFile::exportSelectionOrActiveClipMidi(dragModel, &dragTracks, dragFile);
+        dragClip->notes.clear();
+        dragModel.clearAllNotes(false);
+        auto* other = dragTracks.addTrack("Other", TrackType::Instrument);
+        MidiClip otherClip;
+        otherClip.notes.push_back(makeSelNote(9009, 72, 0.0));
+        other->addClip(otherClip);
+        const bool empty = !ProjectFile::exportSelectionOrActiveClipMidi(dragModel, &dragTracks, dragFile);
+        dragFile.loadFileAsData(after);
+        check("muted-only selection and empty clip never overwrite a file with unrelated tracks",
+              rejected && empty && prior.getSize() > 0 && prior == after);
+    }
+
+    checkMidiRoundTrips(temporaryFiles, check);
+    checkTimelineAnalysis(temporaryFiles, check);
     return failures == 0 ? 0 : 1;
 }
 

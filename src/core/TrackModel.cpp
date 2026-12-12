@@ -54,43 +54,88 @@ Track::Track(int id, const juce::String& name, TrackType type)
     }
 }
 
+bool ChordEvent::setSymbol(const juce::String& name, const juce::String& roman)
+{
+    if (chordName == name && romanNumeral == roman) return false;
+    if (chordName != name)
+    {
+        int length = 0;
+        if (const int pc = ScaleDefinitions::readPitchClass(name, &length); pc >= 0) root = pc;
+        chordName = name;
+    }
+    romanNumeral = roman;
+    return true;
+}
+
+bool Track::isBlankPianoPlaceholder() const
+{
+    if (!initialPiano || clips.size() != 1 || trackName != "Piano" || muted || solo || locked
+        || harmonizeEnabled || volume != 1.0f || pan != 0.0f || !hasAuxMarker || !auxModes.empty()
+        || assignedVstName.isNotEmpty() || assignedVstIdentifier.isNotEmpty()
+        || assignedVstDescription.isNotEmpty() || assignedVstState.getSize() != 0
+        || parentFolderId != -1 || parentTrackId != -1 || folderNotes.isNotEmpty()
+        || trackColor != juce::Colour(0xff2575fc) || !audioClips.empty() || !markers.empty()
+        || !modes.empty() || !chords.empty() || !timeSignatures.empty() || !tempoEvents.empty())
+        return false;
+    const auto& clip = clips.front();
+    return clip.id == 1 && clip.name == "Piano Melody" && clip.startBeat == 0.0
+        && clip.lengthBeats == 16.0 && clip.notes.empty() && clip.midiEvents.empty() && !clip.isMuted
+        && !clip.hasCustomColor && clip.color == trackColor;
+}
+
+namespace
+{
+const std::vector<ChordEvent>& exampleChords()
+{
+    static const std::vector<ChordEvent> events {
+        { 1,  0.0, 4.0, 0, "Cmaj7", "I" },
+        { 2,  4.0, 4.0, 9, "Am7", "vi" },
+        { 3,  8.0, 4.0, 2, "Dm7", "ii" },
+        { 4, 12.0, 4.0, 7, "G7", "V" }
+    };
+    return events;
+}
+
+const std::vector<ModeEvent>& exampleModes()
+{
+    static const std::vector<ModeEvent> events {
+        { 1, 0.0, 8.0, "Section A (C Major)", "C", 0, "Ionian (Natural Major)", juce::Colour(0xff10b981) },
+        { 2, 8.0, 8.0, "Section B (Modulation)", "A", 9, "Aeolian (Natural Minor)", juce::Colour(0xff06b6d4) }
+    };
+    return events;
+}
+}
+
+bool Track::isExampleChord(const ChordEvent& chord) const
+{
+    if (!initialHarmony || trackType != TrackType::Chord) return false;
+    auto original = chord;
+    original.isSelected = false;
+    return std::find(exampleChords().begin(), exampleChords().end(), original) != exampleChords().end();
+}
+
+bool Track::hasUneditedExampleHarmony() const
+{
+    if (!initialHarmony) return false;
+    const auto unchanged = [](auto event, const auto& original) {
+        event.isSelected = false;
+        return event == original;
+    };
+    if (trackType == TrackType::Chord)
+        return std::equal(chords.begin(), chords.end(), exampleChords().begin(), exampleChords().end(), unchanged);
+    return trackType == TrackType::Mode
+        && std::equal(modes.begin(), modes.end(), exampleModes().begin(), exampleModes().end(), unchanged);
+}
+
 TrackModel::TrackModel()
 {
-    // Initialize standard Cubase project track hierarchy:
-    // 1. Chord Track
     auto* chordTrk = addTrack("Chord Track", TrackType::Chord);
-    ChordEvent c1 { 1, 0.0, 4.0, 0, "Cmaj7", "I", juce::Colour(0xfff59e0b) };
-    ChordEvent c2 { 2, 4.0, 4.0, 9, "Am7", "vi", juce::Colour(0xfff59e0b) };
-    ChordEvent c3 { 3, 8.0, 4.0, 2, "Dm7", "ii", juce::Colour(0xfff59e0b) };
-    ChordEvent c4 { 4, 12.0, 4.0, 7, "G7", "V", juce::Colour(0xfff59e0b) };
-    chordTrk->getChords().push_back(c1);
-    chordTrk->getChords().push_back(c2);
-    chordTrk->getChords().push_back(c3);
-    chordTrk->getChords().push_back(c4);
+    chordTrk->initialHarmony = true;
+    chordTrk->getChords() = exampleChords();
 
-    // 2. Dedicated Mode Track (Responsible for Scale / Tonality & Piano Roll Coloring)
     auto* modeTrk = addTrack("Mode Track", TrackType::Mode);
-    ModeEvent md1;
-    md1.id = 1;
-    md1.startBeat = 0.0;
-    md1.lengthBeats = 8.0;
-    md1.name = "Section A (C Major)";
-    md1.tonic = "C";
-    md1.tonicPc = 0;
-    md1.scaleName = "Ionian (Natural Major)";
-    md1.color = juce::Colour(0xff10b981);
-    modeTrk->getModes().push_back(md1);
-
-    ModeEvent md2;
-    md2.id = 2;
-    md2.startBeat = 8.0;
-    md2.lengthBeats = 8.0;
-    md2.name = "Section B (Modulation)";
-    md2.tonic = "A";
-    md2.tonicPc = 9;
-    md2.scaleName = "Aeolian (Natural Minor)";
-    md2.color = juce::Colour(0xff06b6d4);
-    modeTrk->getModes().push_back(md2);
+    modeTrk->initialHarmony = true;
+    modeTrk->getModes() = exampleModes();
 
     // 3. Pure Cubase-Style Marker Track (For arrangement milestones & flags, allows overlap)
     auto* markerTrk = addTrack("Marker Track", TrackType::Marker);
@@ -112,6 +157,7 @@ TrackModel::TrackModel()
 
     // 4. Primary Instrument Track
     auto* inst1 = addTrack("Piano", TrackType::Instrument);
+    inst1->initialPiano = true;
     inst1->setHasAuxiliaryMarkerTrack(true);
 
     MidiClip clip1;
@@ -131,7 +177,7 @@ TrackModel::TrackModel()
     ts1.denominator = 4;
     timeSigTrk->getTimeSignatures().push_back(ts1);
 
-    activeTrackId = inst1->getId();
+    activeTrackId = lastInstrumentId = inst1->getId();
     activeClipId = clip1.id;
     updatePlaybackSnapshot();
     updateTempoSnapshot();
@@ -145,12 +191,14 @@ void TrackModel::resetToDefaults()
 
 void TrackModel::replaceProjectData(TrackModel& loaded)
 {
+    ++projectGeneration;
     listeners.call([](Listener& l) { l.projectWillReplace(); });
     tracks = std::move(loaded.tracks);
     nextTrackId = 1;
     for (const auto& track : tracks)
         nextTrackId = std::max(nextTrackId, track->getId() + 1);
     activeTrackId = loaded.activeTrackId;
+    lastInstrumentId = loaded.lastInstrumentId;
     activeClipId = loaded.activeClipId;
     barNumberOffset = loaded.barNumberOffset;
     chordDisplayMode = loaded.chordDisplayMode;
@@ -288,6 +336,8 @@ bool TrackModel::splitMidiClip(int trackId, int64_t clipId, double splitBeat,
     right.startBeat = splitBeat;
     right.lengthBeats = found->startBeat + found->lengthBeats - splitBeat;
     right.notes.clear();
+    std::erase_if(right.midiEvents, [splitBeat](const auto& m) { return m.getTimeStamp() < splitBeat; });
+    std::erase_if(found->midiEvents, [splitBeat](const auto& m) { return m.getTimeStamp() >= splitBeat; });
     right.isSelected = true;
     std::vector<NoteEvent> leftNotes;
     leftNotes.reserve(found->notes.size());
@@ -550,24 +600,20 @@ const Track* TrackModel::getTrackById(int id) const
     return nullptr;
 }
 
+const Track* TrackModel::getAnalysisInstrumentTrack() const
+{
+    const auto* track = getTrackById(activeTrackId);
+    if (track && track->getType() == TrackType::Instrument) return track;
+    const auto* last = getTrackById(lastInstrumentId);
+    return last && last->getType() == TrackType::Instrument ? last : nullptr;
+}
+
 Track* TrackModel::getActiveInstrumentTrack()
 {
-    if (auto* t = getTrackById(activeTrackId))
-        if (t->getType() == TrackType::Instrument)
-            return t;
-
-    if (activeClipId > 0)
-    {
-        for (auto& t : tracks)
-        {
-            if (t->getType() == TrackType::Instrument)
-            {
-                for (const auto& c : t->getClips())
-                    if (c.id == activeClipId)
-                        return t.get();
-            }
-        }
-    }
+    // Clip IDs need only be unique within a track. Global lanes retain
+    // the last instrument explicitly, including when tracks share a clip ID.
+    if (const auto* track = getAnalysisInstrumentTrack())
+        return getTrackById(track->getId());
 
     for (auto& t : tracks)
         if (t->getType() == TrackType::Instrument)
@@ -664,105 +710,150 @@ const Track* TrackModel::getTempoTrack() const
     return nullptr;
 }
 
-double TrackModel::getTempoAtBeat(double beat, double fallbackBpm) const
+double TempoSegment::secondsForBeats(double delta) const
+{
+    if (std::abs(slope) < 1.0e-10) return delta * 60.0 / bpm;
+    return (60.0 / slope) * std::log1p(delta * slope / bpm);
+}
+
+double TempoSegment::beatsForSeconds(double seconds) const
+{
+    if (std::abs(slope) < 1.0e-10) return seconds * bpm / 60.0;
+    return (bpm / slope) * std::expm1(seconds * slope / 60.0);
+}
+
+TempoSegment TrackModel::getTempoSegment(double beat, double fallbackBpm) const
 {
     std::shared_ptr<const std::vector<TempoEvent>> events;
     {
         const juce::SpinLock::ScopedLockType sl(tempoSnapshotLock);
         events = tempoSnapshot;
     }
-    if (events == nullptr || events->empty())
-        return fallbackBpm;
+    TempoSegment segment { std::max(20.0, fallbackBpm) };
+    if (events == nullptr || events->empty()) return segment;
+    const auto next = std::upper_bound(events->begin(), events->end(), beat,
+        [](double position, const TempoEvent& event) { return position < event.startBeat; });
+    if (next != events->end()) segment.endBeat = next->startBeat;
+    if (next == events->begin()) return segment; // before the first explicit tempo
 
-    if (beat <= events->front().startBeat)
-        return events->front().bpm;
-
-    if (beat >= events->back().startBeat)
-        return events->back().bpm;
-
-    for (size_t i = 0; i + 1 < events->size(); ++i)
+    const auto& current = *std::prev(next);
+    segment.bpm = std::max(20.0, current.bpm);
+    if (current.type == TempoTransitionType::Ramp && next != events->end())
     {
-        const auto& e1 = (*events)[i];
-        const auto& e2 = (*events)[i + 1];
-
-        if (beat >= e1.startBeat && beat < e2.startBeat)
-        {
-            if (e1.type == TempoTransitionType::Jump)
-            {
-                return e1.bpm;
-            }
-            else
-            {
-                double span = e2.startBeat - e1.startBeat;
-                if (span <= 0.0001)
-                    return e2.bpm;
-                double alpha = (beat - e1.startBeat) / span;
-                return e1.bpm + alpha * (e2.bpm - e1.bpm);
-            }
-        }
+        segment.slope = (std::max(20.0, next->bpm) - segment.bpm) / (next->startBeat - current.startBeat);
+        segment.bpm += segment.slope * (beat - current.startBeat);
     }
+    return segment;
+}
 
-    return events->back().bpm;
+double TrackModel::getTempoAtBeat(double beat, double fallbackBpm) const
+{
+    return getTempoSegment(beat, fallbackBpm).bpm;
 }
 
 double TrackModel::getSecondsBetweenBeats(double startBeat, double endBeat, double fallbackBpm) const
 {
-    const double start = std::max(0.0, startBeat);
-    if (!std::isfinite(start) || !std::isfinite(endBeat) || endBeat <= start) return 0.0;
-    std::shared_ptr<const std::vector<TempoEvent>> events;
-    {
-        const juce::SpinLock::ScopedLockType sl(tempoSnapshotLock);
-        events = tempoSnapshot;
-    }
-    if (events == nullptr || events->empty())
-        return (endBeat - start) * 60.0 / std::max(20.0, fallbackBpm);
-
+    double beat = std::max(0.0, startBeat);
+    if (!std::isfinite(beat) || !std::isfinite(endBeat) || endBeat <= beat) return 0.0;
     double seconds = 0.0;
-    if (start < events->front().startBeat)
-        seconds += (std::min(endBeat, events->front().startBeat) - start)
-            * 60.0 / std::max(20.0, events->front().bpm);
-
-    for (size_t i = 0; i < events->size(); ++i)
+    while (beat < endBeat)
     {
-        const auto& event = (*events)[i];
-        const double from = std::max(start, event.startBeat);
-        const double to = std::min(endBeat, i + 1 < events->size()
-            ? (*events)[i + 1].startBeat : endBeat);
-        if (to <= from) continue;
-        if (event.type == TempoTransitionType::Ramp && i + 1 < events->size())
-        {
-            const auto& next = (*events)[i + 1];
-            const double slope = (next.bpm - event.bpm) / std::max(1.0e-9, next.startBeat - event.startBeat);
-            if (std::abs(slope) > 1.0e-9)
-            {
-                const double bpmFrom = std::max(20.0, event.bpm + slope * (from - event.startBeat));
-                const double bpmTo = std::max(20.0, event.bpm + slope * (to - event.startBeat));
-                seconds += 60.0 / slope * std::log(bpmTo / bpmFrom);
-                continue;
-            }
-        }
-        seconds += (to - from) * 60.0 / std::max(20.0, event.bpm);
+        const auto segment = getTempoSegment(beat, fallbackBpm);
+        const double until = std::min(endBeat, segment.endBeat);
+        seconds += segment.secondsForBeats(until - beat);
+        beat = until;
     }
-    return std::max(0.0, seconds);
+    return seconds;
 }
 
 double TrackModel::getBeatAfterSeconds(double startBeat, double seconds, double fallbackBpm) const
 {
-    if (!std::isfinite(startBeat) || !std::isfinite(seconds) || seconds <= 0.0)
-        return std::max(0.0, startBeat);
-    const double start = std::max(0.0, startBeat);
-    double low = start;
-    double high = start + std::max(1.0, seconds * 400.0 / 60.0);
-    for (int i = 0; i < 8 && getSecondsBetweenBeats(start, high, fallbackBpm) < seconds; ++i)
-        high = start + (high - start) * 2.0;
-    for (int i = 0; i < 40; ++i)
+    double beat = std::max(0.0, startBeat);
+    if (!std::isfinite(startBeat) || !std::isfinite(seconds) || seconds <= 0.0) return beat;
+    while (seconds > 0.0)
     {
-        const double middle = (low + high) * 0.5;
-        if (getSecondsBetweenBeats(start, middle, fallbackBpm) < seconds)
-            low = middle;
-        else high = middle;
+        const auto segment = getTempoSegment(beat, fallbackBpm);
+        const double duration = segment.secondsForBeats(segment.endBeat - beat);
+        if (seconds <= duration) return beat + segment.beatsForSeconds(seconds);
+        seconds -= duration;
+        beat = segment.endBeat;
     }
-    return high;
+    return beat;
+}
+
+namespace
+{
+template <typename Events>
+auto currentEvent(Events& events, double beat)
+{
+    auto current = events.end();
+    for (auto it = events.begin(); it != events.end(); ++it)
+        if (it->startBeat <= beat && (current == events.end() || it->startBeat >= current->startBeat))
+            current = it;
+    return current;
+}
+}
+
+bool TrackModel::canEditTempoAt(double beat) const
+{
+    const auto* track = getTempoTrack();
+    if (track == nullptr) return true;
+    if (track->isLocked()) return false;
+    // Interpolated points have no editable value of their own. Changing a
+    // neighbouring anchor to match them could distort the entire ramp.
+    const auto& events = track->getTempoEvents();
+    const auto active = currentEvent(events, beat);
+    return active == events.end() || active->startBeat == beat
+        || active->type != TempoTransitionType::Ramp || getTempoSegment(beat, 120.0).slope == 0.0;
+}
+
+bool TrackModel::setTransportTempo(MidiModel& model, double beat, double bpm)
+{
+    if (!std::isfinite(beat) || !std::isfinite(bpm) || bpm < 20.0 || bpm > 400.0
+        || !canEditTempoAt(beat)) return false;
+    bool initial = true;
+    if (auto* track = getTempoTrack())
+    {
+        auto& events = track->getTempoEvents();
+        if (auto it = currentEvent(events, beat); it != events.end())
+        {
+            initial = it->startBeat == 0.0;
+            it->bpm = bpm;
+        }
+    }
+    if (initial)
+    {
+        model.setBpm(bpm);
+        setFallbackTempoBpm(bpm);
+    }
+    triggerTempoChanged();
+    return true;
+}
+
+bool TrackModel::setTransportMeter(MidiModel& model, double beat, int numerator, int denominator)
+{
+    if (!std::isfinite(beat) || beat < 0.0 || numerator < 1 || numerator > 255
+        || denominator < 1 || denominator > 1024 || (denominator & (denominator - 1)) != 0)
+        return false;
+    bool initial = true;
+    if (auto* track = getTimeSignatureTrack())
+    {
+        if (track->isLocked()) return false;
+        auto& events = track->getTimeSignatures();
+        if (auto it = currentEvent(events, beat); it != events.end())
+        {
+            initial = it->startBeat == 0.0;
+            it->numerator = numerator;
+            it->denominator = denominator;
+        }
+    }
+    if (initial)
+    {
+        setDefaultTimeSignature(numerator, denominator);
+        model.setTimeSignature(numerator, denominator);
+    }
+    triggerTimeSignaturesChanged();
+    return true;
 }
 
 void TrackModel::setFallbackTempoBpm(double bpm)
@@ -935,169 +1026,109 @@ std::vector<Track*> TrackModel::getVisibleTracks() const
     return list;
 }
 
-std::vector<BarSpan> TrackModel::getBarTimeline(double maxBeat, int fallbackNumerator, int fallbackDenominator) const
+namespace
 {
-    if (fallbackNumerator <= 0) fallbackNumerator = defaultTimeSigNumerator;
-    if (fallbackDenominator <= 0) fallbackDenominator = defaultTimeSigDenominator;
+// Quarter-note positions are absolute. A meter change starts a new bar even
+// when it shortens the preceding bar. The common sorted case needs no heap
+// allocation for point queries, including the transport and snap grid.
+struct MeterSection
+{
+    double start, end;
+    int firstBar, numerator, denominator;
+    double length() const { return 4.0 * numerator / denominator; }
 
-    fallbackNumerator = std::clamp(fallbackNumerator, 1, 32);
-    fallbackDenominator = std::clamp(fallbackDenominator, 1, 32);
-
-    std::vector<BarSpan> timeline;
-    std::vector<TimeSignatureEvent> sigs;
-
-    if (const auto* tsTrack = getTimeSignatureTrack())
-        sigs = tsTrack->getTimeSignatures();
-
-    std::sort(sigs.begin(), sigs.end(), [](const TimeSignatureEvent& a, const TimeSignatureEvent& b) {
-        return a.startBeat < b.startBeat;
-    });
-
-    double currentBeat = 0.0;
-    int barIdx = 1;
-    double targetEnd = std::max(64.0, maxBeat + 16.0);
-
-    while (currentBeat < targetEnd && barIdx < 2000)
+    BarSpan atOffset(int offset) const
     {
-        int num = fallbackNumerator;
-        int denom = fallbackDenominator;
-        double nextTsBeat = 1e9;
-
-        // Piecewise-constant time signature lookup:
-        // Find latest event at or before currentBeat
-        for (const auto& ts : sigs)
-        {
-            if (ts.startBeat <= currentBeat + 0.001)
-            {
-                num = ts.numerator;
-                denom = ts.denominator;
-            }
-            else
-            {
-                if (ts.startBeat < nextTsBeat)
-                    nextTsBeat = ts.startBeat;
-            }
-        }
-
-        num = std::clamp(num, 1, 32);
-        denom = std::clamp(denom, 1, 32);
-        double barLength = (double)num * (4.0 / (double)denom);
-
-        // Transition gracefully to next time signature at nextTsBeat
-        if (currentBeat + barLength > nextTsBeat + 0.001)
-        {
-            if (nextTsBeat > currentBeat + 0.05)
-                barLength = nextTsBeat - currentBeat;
-        }
-
-        BarSpan span;
-        span.barIndex = barIdx++;
-        span.startBeat = currentBeat;
-        span.endBeat = currentBeat + barLength;
-        span.lengthBeats = barLength;
-        span.numerator = num;
-        span.denominator = denom;
-        timeline.push_back(span);
-
-        currentBeat += barLength;
+        const double first = start + offset * length();
+        const double last = std::min(end, first + length());
+        return { firstBar + offset, first, last, last - first, numerator, denominator };
     }
 
-    return timeline;
+    int offsetAt(double beat) const
+    {
+        return (int)std::clamp(std::floor((beat - start) / length()), 0.0,
+                               (double)(std::numeric_limits<int>::max() - firstBar));
+    }
+};
+
+template <typename Visit>
+void visitMeterSections(const TrackModel& model, int num, int den, Visit visit)
+{
+    if (num <= 0) num = model.getDefaultTimeSigNumerator();
+    if (den <= 0) den = model.getDefaultTimeSigDenominator();
+    MeterSection section { 0.0, 0.0, 1, std::clamp(num, 1, 1024), std::clamp(den, 1, 1024) };
+    if (const auto* track = model.getTimeSignatureTrack())
+    {
+        const auto earlier = [](const auto& a, const auto& b) { return a.startBeat < b.startBeat; };
+        const auto* events = &track->getTimeSignatures();
+        std::vector<TimeSignatureEvent> sorted;
+        if (!std::is_sorted(events->begin(), events->end(), earlier))
+        {
+            sorted = *events;
+            std::stable_sort(sorted.begin(), sorted.end(), earlier);
+            events = &sorted;
+        }
+        for (const auto& event : *events)
+        {
+            if (!std::isfinite(event.startBeat) || event.startBeat < 0.0) continue;
+            if (event.startBeat > section.start)
+            {
+                section.end = event.startBeat;
+                if (!visit(section)) return;
+                const double count = std::ceil((section.end - section.start) / section.length());
+                section.firstBar += (int)std::min(count, (double)(std::numeric_limits<int>::max() - section.firstBar));
+                section.start = section.end;
+            }
+            section.numerator = std::clamp(event.numerator, 1, 1024);
+            section.denominator = std::clamp(event.denominator, 1, 1024);
+        }
+    }
+    section.end = std::numeric_limits<double>::infinity();
+    visit(section);
+}
+
+std::vector<BarSpan> barsInRange(const TrackModel& model, double first, double last,
+                                 int num, int den, size_t limit)
+{
+    std::vector<BarSpan> spans;
+    if (!std::isfinite(first) || !std::isfinite(last) || last < first) return spans;
+    const double end = std::max(64.0, last + 16.0);
+    visitMeterSections(model, num, den, [&](const MeterSection& section) {
+        if (section.end <= first) return true;
+        for (int offset = section.offsetAt(first); spans.size() < limit; ++offset)
+        {
+            const auto span = section.atOffset(offset);
+            if (span.startBeat >= std::min(end, section.end)) break;
+            spans.push_back(span);
+            if (span.barIndex == std::numeric_limits<int>::max()) return false;
+        }
+        return section.end < end && spans.size() < limit;
+    });
+    return spans;
+}
+} // namespace
+
+std::vector<BarSpan> TrackModel::getBarTimeline(double maxBeat, int num, int den) const
+{
+    return barsInRange(*this, 0.0, std::max(0.0, maxBeat), num, den, 1999);
 }
 
 std::vector<BarSpan> TrackModel::getBarTimelineRange(double firstBeat, double lastBeat,
-                                                     int fallbackNumerator,
-                                                     int fallbackDenominator) const
+                                                     int num, int den) const
 {
-    if (!std::isfinite(firstBeat) || !std::isfinite(lastBeat) || lastBeat < firstBeat)
-        return {};
-    if (fallbackNumerator <= 0) fallbackNumerator = defaultTimeSigNumerator;
-    if (fallbackDenominator <= 0) fallbackDenominator = defaultTimeSigDenominator;
-    fallbackNumerator = std::clamp(fallbackNumerator, 1, 32);
-    fallbackDenominator = std::clamp(fallbackDenominator, 1, 32);
-
-    std::vector<TimeSignatureEvent> sigs;
-    if (const auto* track = getTimeSignatureTrack())
-        sigs = track->getTimeSignatures();
-    std::sort(sigs.begin(), sigs.end(), [](const auto& a, const auto& b) {
-        return a.startBeat < b.startBeat;
-    });
-
-    std::vector<BarSpan> timeline;
-    const double first = std::max(0.0, firstBeat);
-    const double end = std::max(64.0, lastBeat + 16.0);
-    double beat = 0.0;
-    int64_t barIndex = 1;
-    while (beat < end && barIndex < std::numeric_limits<int>::max())
-    {
-        int numerator = fallbackNumerator;
-        int denominator = fallbackDenominator;
-        double nextSignatureBeat = std::numeric_limits<double>::infinity();
-        for (const auto& signature : sigs)
-        {
-            if (signature.startBeat <= beat + 0.001)
-            {
-                numerator = signature.numerator;
-                denominator = signature.denominator;
-            }
-            else
-                nextSignatureBeat = std::min(nextSignatureBeat, signature.startBeat);
-        }
-        numerator = std::clamp(numerator, 1, 32);
-        denominator = std::clamp(denominator, 1, 32);
-        const double regularLength = (double)numerator * 4.0 / (double)denominator;
-
-        // Jump across complete off-screen bars; keep the global bar numbering
-        // and stop before any time-signature boundary.
-        const double jumpEnd = std::min(first, nextSignatureBeat);
-        if (beat + regularLength <= jumpEnd - 0.000001)
-        {
-            const double count = std::floor((jumpEnd - beat + 0.000001) / regularLength);
-            const auto skip = (int64_t)std::min(count,
-                (double)(std::numeric_limits<int>::max() - barIndex - 1));
-            if (skip > 0)
-            {
-                beat += (double)skip * regularLength;
-                barIndex += skip;
-                continue;
-            }
-        }
-
-        double length = regularLength;
-        if (beat + length > nextSignatureBeat + 0.001
-            && nextSignatureBeat > beat + 0.05)
-            length = nextSignatureBeat - beat;
-
-        BarSpan span;
-        span.barIndex = (int)barIndex++;
-        span.startBeat = beat;
-        span.endBeat = beat + length;
-        span.lengthBeats = length;
-        span.numerator = numerator;
-        span.denominator = denominator;
-        if (span.endBeat > first - 0.0001)
-            timeline.push_back(span);
-        beat += length;
-    }
-    return timeline;
+    return barsInRange(*this, firstBeat, lastBeat, num, den, std::numeric_limits<size_t>::max());
 }
 
 BarSpan TrackModel::getBarAtBeat(double beat) const
 {
-    auto tl = getBarTimelineRange(beat, beat + 8.0);
-    for (const auto& span : tl)
-    {
-        if (beat >= span.startBeat - 0.0001 && beat < span.endBeat - 0.0001)
-            return span;
-    }
-    if (!tl.empty())
-        return tl.back();
-
-    BarSpan def;
-    def.barIndex = (int)(beat / 4.0) + 1;
-    def.startBeat = (def.barIndex - 1) * 4.0;
-    def.endBeat = def.startBeat + 4.0;
-    return def;
+    BarSpan result;
+    beat = std::isfinite(beat) ? std::max(0.0, beat) : 0.0;
+    visitMeterSections(*this, -1, -1, [&](const MeterSection& section) {
+        if (beat >= section.end) return true;
+        result = section.atOffset(section.offsetAt(beat));
+        return false;
+    });
+    return result;
 }
 
 int TrackModel::beatToBarNumber(double beat) const
@@ -1107,22 +1138,13 @@ int TrackModel::beatToBarNumber(double beat) const
 
 double TrackModel::barToStartBeat(int barNumber) const
 {
-    if (barNumber <= 1)
-        return 0.0;
-
-    // Every supported meter is at most 128 beats long. Search by absolute
-    // beat using the range-aware bar lookup, avoiding a full bar list.
-    double low = 0.0;
-    double high = (double)barNumber * 128.0;
-    for (int i = 0; i < 64; ++i)
-    {
-        const double middle = low + (high - low) * 0.5;
-        if (getBarAtBeat(middle).barIndex < barNumber)
-            low = middle;
-        else
-            high = middle;
-    }
-    return getBarAtBeat(high + 0.0002).startBeat;
+    if (barNumber <= 1) return 0.0;
+    double result = 0.0;
+    visitMeterSections(*this, -1, -1, [&](const MeterSection& section) {
+        result = section.atOffset(barNumber - section.firstBar).startBeat;
+        return result >= section.end;
+    });
+    return result;
 }
 
 bool TrackModel::canPlaceEvent(int trackId, double startBeat, double lengthBeats, int64_t ignoreSelfId, const juce::String& ignoreSelfStrId) const
@@ -1230,11 +1252,12 @@ void TrackModel::selectAllArrangerEvents()
     triggerTracksChanged();
 }
 
-int TrackModel::getSelectedArrangerEventCount() const
+int TrackModel::getSelectedArrangerEventCount(bool editableOnly) const
 {
     int count = 0;
     for (const auto& t : tracks)
     {
+        if (editableOnly && t->isLocked()) continue;
         for (const auto& c : t->getClips()) if (c.isSelected) count++;
         for (const auto& c : t->getAudioClips()) if (c.isSelected) count++;
         for (const auto& c : t->getChords()) if (c.isSelected) count++;
@@ -1251,6 +1274,8 @@ void TrackModel::setActiveTrackId(int id)
     if (activeTrackId != id)
     {
         activeTrackId = id;
+        if (const auto* source = getTrackById(id); source && source->getType() == TrackType::Instrument)
+            lastInstrumentId = id;
         if (auto* trk = getTrackById(id))
         {
             if (!trk->getClips().empty())
@@ -1275,15 +1300,12 @@ void TrackModel::setActiveClip(int trackId, int64_t clipId, MidiModel* midiModel
         return;
 
     // 1. Save current midiModel notes into currently active clip if requested
-    if (midiModelToSync != nullptr)
-    {
-        if (auto* oldClip = getActiveClip())
-        {
-            oldClip->notes = midiModelToSync->getNotes();
-        }
-    }
+    if (midiModelToSync != nullptr && canEditActiveClip())
+        getActiveClip()->notes = midiModelToSync->getNotes();
 
     activeTrackId = trackId;
+    if (const auto* source = getTrackById(trackId); source && source->getType() == TrackType::Instrument)
+        lastInstrumentId = trackId;
     activeClipId = clipId;
 
     // 2. Load newly active clip notes into midiModel
@@ -1406,11 +1428,19 @@ void TrackModel::updatePlaybackSnapshot()
                 pne.startBeat = n.startBeat;
                 pne.lengthBeats = n.lengthBeats;
                 pne.velocity = n.velocity;
+                pne.midiChannel = n.midiChannel;
                 pne.isMuted = false;
                 snapshot->push_back(pne);
             }
         }
     }
+
+    std::sort(snapshot->begin(), snapshot->end(), [](const PlaybackNoteEvent& a, const PlaybackNoteEvent& b) {
+        if (a.startBeat != b.startBeat) return a.startBeat < b.startBeat;
+        if (a.trackId != b.trackId) return a.trackId < b.trackId;
+        if (a.pitch != b.pitch) return a.pitch < b.pitch;
+        return a.id < b.id;
+    });
 
     const juce::SpinLock::ScopedLockType sl(playbackSnapshotLock);
     playbackSnapshot = snapshot;
@@ -1422,7 +1452,7 @@ void TrackModel::updateTempoSnapshot()
     auto snapshot = std::make_shared<std::vector<TempoEvent>>();
     if (const auto* tempoTrack = getTempoTrack())
         *snapshot = tempoTrack->getTempoEvents();
-    std::sort(snapshot->begin(), snapshot->end(), [](const TempoEvent& a, const TempoEvent& b) {
+    std::stable_sort(snapshot->begin(), snapshot->end(), [](const TempoEvent& a, const TempoEvent& b) {
         return a.startBeat < b.startBeat;
     });
     {
@@ -1459,13 +1489,13 @@ const MidiClip* TrackModel::getActiveClip() const
     return nullptr;
 }
 
-const ModeEvent* TrackModel::findEffectiveModeAtBeat(double beat) const
+const ModeEvent* TrackModel::findEffectiveModeAtBeat(double beat, const Track* source) const
 {
     if (!modeTrackOverrideEnabled)
         return nullptr;
 
-    // 1. Check active track auxiliary mode track first
-    if (auto* activeTrk = const_cast<TrackModel*>(this)->getTrackById(activeTrackId))
+    // Whole-track analysis may be launched from a global lane.
+    if (const auto* activeTrk = source ? source : getTrackById(activeTrackId))
     {
         if (activeTrk->hasAuxiliaryMarkerTrack())
         {
@@ -1549,6 +1579,22 @@ void TrackModel::getModeAtBeat(double beat, int defaultTonicPc, const juce::Stri
     }
 }
 
+bool Track::mergeWouldUnmuteChannelEvents(const std::vector<int64_t>& clipIds) const
+{
+    bool hasAudiblePart = false;
+    bool hasMutedMessages = false;
+    for (const auto& part : clips)
+    {
+        if (std::find(clipIds.begin(), clipIds.end(), part.id) == clipIds.end()) continue;
+        if (!part.isMuted) hasAudiblePart = true;
+        else if (std::any_of(part.midiEvents.begin(), part.midiEvents.end(),
+                             [](const auto& event) { return !event.isMetaEvent(); }))
+            hasMutedMessages = true;
+        if (hasAudiblePart && hasMutedMessages) return true;
+    }
+    return false;
+}
+
 bool TrackModel::mergeClips(int trackId, const std::vector<int64_t>& clipIds, juce::UndoManager* undoManager)
 {
     auto* trk = getTrackById(trackId);
@@ -1567,8 +1613,12 @@ bool TrackModel::mergeClips(int trackId, const std::vector<int64_t>& clipIds, ju
             remaining.push_back(c);
     }
 
-    if (toMerge.size() < 2)
+    // Note mutes can be represented on individual notes. Channel events
+    // have no independent mute state, so reject a lossy mixed merge.
+    if (toMerge.size() < 2 || trk->mergeWouldUnmuteChannelEvents(clipIds))
         return false;
+    const bool allMuted = std::all_of(toMerge.begin(), toMerge.end(),
+                                      [](const auto& part) { return part.isMuted; });
 
     double minStart = 1e9;
     double maxEnd = -1e9;
@@ -1595,11 +1645,12 @@ bool TrackModel::mergeClips(int trackId, const std::vector<int64_t>& clipIds, ju
                 n.id = nextNoteId++;
                 seenNoteIds.insert(n.id);
             }
+            if (!allMuted && c.isMuted) n.isMuted = true;
             mergedNotes.push_back(n);
         }
     }
 
-    if (minStart > maxEnd) return false;
+    if (minStart >= maxEnd) return false;
 
     int64_t nextClipId = juce::Time::currentTimeMillis();
     for (const auto& existing : oldClips)
@@ -1609,8 +1660,13 @@ bool TrackModel::mergeClips(int trackId, const std::vector<int64_t>& clipIds, ju
     newClip.id = nextClipId;
     newClip.name = mergedName;
     newClip.startBeat = minStart;
-    newClip.lengthBeats = std::max(1.0, maxEnd - minStart);
-    newClip.notes = mergedNotes;
+    newClip.lengthBeats = maxEnd - minStart;
+    newClip.isMuted = allMuted;
+    newClip.notes = std::move(mergedNotes);
+    for (const auto& part : toMerge)
+        newClip.midiEvents.insert(newClip.midiEvents.end(), part.midiEvents.begin(), part.midiEvents.end());
+    std::stable_sort(newClip.midiEvents.begin(), newClip.midiEvents.end(),
+        [](const auto& a, const auto& b) { return a.getTimeStamp() < b.getTimeStamp(); });
     newClip.color = mergedColor;
     newClip.hasCustomColor = mergedHasCustomColor;
     newClip.isSelected = true;

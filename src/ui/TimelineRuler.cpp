@@ -59,7 +59,7 @@ void TimelineRuler::mouseMove(const juce::MouseEvent& e)
 void TimelineRuler::mouseDown(const juce::MouseEvent& e)
 {
     double clickedBeat = std::max(0.0, xToBeat((float)e.x));
-    double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(clickedBeat) : clickedBeat;
+    double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(clickedBeat, trackModel) : clickedBeat;
     float loopX1 = beatToX(midiModel.getLoopStart());
     float loopX2 = beatToX(midiModel.getLoopEnd());
 
@@ -112,7 +112,7 @@ void TimelineRuler::mouseDown(const juce::MouseEvent& e)
 void TimelineRuler::mouseDrag(const juce::MouseEvent& e)
 {
     double currentBeat = std::max(0.0, xToBeat((float)e.x));
-    double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(currentBeat) : currentBeat;
+    double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(currentBeat, trackModel) : currentBeat;
 
     if (currentDrag == DragTarget::Playhead)
     {
@@ -265,7 +265,8 @@ void TimelineRuler::paint(juce::Graphics& g)
                 // Sub-beats only when zoomed in
                 if (trBarSkip <= 1 && pixelsPerBeat >= 12.0)
                 {
-                    double snapStep = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 1.0;
+                    double snapStep = midiModel.isSnapEnabled()
+                        ? (midiModel.getSnapDivision() == SnapDivision::Bar ? bar.lengthBeats : midiModel.getSnapBeatInterval()) : 1.0;
                     if (midiModel.isSnapTriplet())
                     {
                         double tStep = midiModel.getSnapBeatInterval();
@@ -387,7 +388,7 @@ void TimelineRuler::timerCallback()
         onEdgeScroll(deltaPx);
 
         double curBeat = std::max(0.0, xToBeat((float)lastDragMousePos.x));
-        double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(curBeat) : curBeat;
+        double qBeat = midiModel.isSnapEnabled() ? midiModel.quantizeBeat(curBeat, trackModel) : curBeat;
         audioEngine.setPlayheadBeat(qBeat);
         repaint();
     }

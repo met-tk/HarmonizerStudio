@@ -356,6 +356,40 @@ GroupPlan prepareGroup(const std::vector<NoteEvent>& group, const MidiClip& clip
                 return reject(u8"当前音域无法生成降七级属七和弦。");
             break;
         }
+        case ReharmonizationAlgorithm::NegativeHarmony:
+        {
+            auto reflect = [&layout](int p) { return pc(2 * layout.tonicPc + 7 - p); };
+            std::vector<int> tones;
+            tones.reserve(sourcePcs.size());
+            for (int tone : sourcePcs)
+                tones.push_back(reflect(tone));
+            std::sort(tones.begin(), tones.end());
+            consider(reflect(root), std::move(tones));
+            if (best.voicing.pitches.empty())
+                return reject(u8"当前和弦在负和声轴映射下无可用变化或超出音域。");
+            break;
+        }
+        case ReharmonizationAlgorithm::AxisSubstitution:
+        {
+            for (int distance : { -3, 3, 6 })
+            {
+                const int targetRoot = pc(root + distance);
+                std::vector<int> tones;
+                tones.reserve(sourcePcs.size());
+                tones.push_back(targetRoot);
+                for (int tone : sourcePcs)
+                {
+                    const int iv = pc(tone - root);
+                    if (iv != 0)
+                        tones.push_back(pc(targetRoot + iv));
+                }
+                std::sort(tones.begin(), tones.end());
+                consider(targetRoot, std::move(tones));
+            }
+            if (best.voicing.pitches.empty())
+                return reject(u8"当前和弦没有可用的轴心替代方案。");
+            break;
+        }
     }
     if (best.voicing.pitches.size() != sorted.size())
         return reject(u8"当前音域无法生成完整替代和弦，请调整选中音符的音高。");

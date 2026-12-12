@@ -1,0 +1,26 @@
+Licence and attribution provenance
+==================================
+
+Paths below are relative to the Harmonizer Studio source repository.
+Full-file copies preserve the vendored bytes unchanged.
+
+Inno-Setup-LICENSE.txt <- official Inno Setup 6.7.4 portable compiler license.txt
+Installer translation ../languages/ChineseSimplified.isl <- Portapps Inno Setup 7.1.0-6 archive, upstream 6.5.0+ messages by Zhenghan Yang; SHA256 E0B0B350E2245F3C5E65586DFE43D574F6E7F06F2261149ABA284954B3FC9A8D
+
+JUCE-LICENSE.md <- third_party/JUCE/LICENSE.md
+AGPL-3.0.md <- third_party/JUCE/modules/juce_gui_extra/native/typescript/webview-interop/LICENSE-AGPL.md
+JUCE.spdx.json <- third_party/JUCE/JUCE.spdx.json
+zlib-LICENSE.txt <- third_party/JUCE/modules/juce_core/zip/zlib/LICENSE
+HarfBuzz-COPYING.txt <- third_party/JUCE/modules/juce_graphics/fonts/harfbuzz/COPYING
+SheenBidi-LICENSE.txt <- third_party/JUCE/modules/juce_graphics/unicode/sheenbidi/LICENSE
+LunaSVG-LICENSE.txt <- third_party/JUCE/modules/juce_graphics/drawables/lunasvg/LICENSE
+PlutoVG-LICENSE.txt <- third_party/JUCE/modules/juce_graphics/drawables/lunasvg/plutovg/LICENSE
+libpng-LICENSE.txt <- third_party/JUCE/modules/juce_graphics/image_formats/pnglib/LICENSE
+IJG-README.txt <- third_party/JUCE/modules/juce_graphics/image_formats/jpglib/README
+FLAC-LICENSE.txt <- third_party/JUCE/modules/juce_audio_formats/codecs/flac/Flac Licence.txt
+Ogg-Vorbis-LICENSE.txt <- third_party/JUCE/modules/juce_audio_formats/codecs/oggvorbis/Ogg Vorbis Licence.txt
+libvorbis-COPYING.txt <- third_party/JUCE/modules/juce_audio_formats/codecs/oggvorbis/libvorbis-1.3.7/COPYING
+VST3-SDK-LICENSE.txt <- third_party/JUCE/modules/juce_audio_processors_headless/format_types/VST3_SDK/LICENSE.txt
+FLAC-source-notice.txt <- attribution comment in third_party/JUCE/modules/juce_audio_formats/codecs/flac/libFLAC/stream_decoder.c
+FLAC-MD5-notice.txt <- attribution comment in third_party/JUCE/modules/juce_audio_formats/codecs/flac/libFLAC/md5.c
+PreSonus-notice.txt <- attribution comment in third_party/JUCE/modules/juce_audio_processors_headless/format_types/pslextensions/ipslviewembedding.h

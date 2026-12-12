@@ -90,7 +90,7 @@ public:
     void loadConfig();
 
     // Temporary diagnostic logging to file (release builds have no console)
-    static void debugLog(const juce::String& message);
+    void debugLog(const juce::String& message);
 
     // Load guard: a plugin that killed the process mid-load is refused next time
     bool isPluginBlocked(const juce::String& identifier) const { return blockedPluginIdentifiers.contains(identifier); }
@@ -117,6 +117,7 @@ private:
     {
         std::unique_ptr<juce::AudioPluginInstance> instance;
         juce::AudioBuffer<float> processBuffer;
+        juce::MidiBuffer processMidi;
         juce::String identifier;
         juce::String descriptionXml;
     };

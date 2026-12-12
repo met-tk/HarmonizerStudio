@@ -131,7 +131,8 @@ public:
     /** Splits a time-spanning selection into local chords before classifying each pitch set. */
     static std::vector<IdentifiedChordGroup> identifyChordGroups(
         const std::vector<NoteEvent>& notes, double barLengthBeats,
-        const std::function<ChordAnalysisContext(double)>& contextAtBeat);
+        const std::function<ChordAnalysisContext(double)>& contextAtBeat,
+        const TrackModel* timeline = nullptr);
 
     /** Classifies a chord directly from a list of MIDI pitches. */
     static IdentifiedChord identifyChordFromPitches(const std::vector<int>& pitches,
@@ -147,6 +148,7 @@ public:
         juce::String category; // "Triad", "Seventh", "Sixth", "Extended", "Altered"
         std::vector<int> requiredIntervals;
         std::vector<std::vector<int>> acceptedVoicings; // Equally valid sets, e.g. 13 without 11
+        bool recognitionOnly = false; // Keep the existing editor menu for new chords.
     };
     static const std::vector<QualityOption>& getSupportedQualities();
 

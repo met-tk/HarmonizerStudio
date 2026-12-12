@@ -104,7 +104,8 @@ const std::vector<ChordClassifier::QualityOption>& qualityCatalog()
         { "13sus4", "Dominant thirteenth suspended fourth", "Extended", { 0, 2, 5, 7, 9, 10 } },
         { "13(b9)", "Dominant thirteenth flat ninth", "Altered", { 0, 1, 4, 7, 9, 10 } },
         { "13(#9)", "Dominant thirteenth sharp ninth", "Altered", { 0, 3, 4, 7, 9, 10 } },
-        { "13(#11)", "Dominant thirteenth sharp eleventh", "Altered", { 0, 2, 4, 6, 7, 9, 10 } }
+        { "13(#11)", "Dominant thirteenth sharp eleventh", "Altered", { 0, 2, 4, 6, 7, 9, 10 } },
+        { "maj13#11", "Major thirteenth sharp eleventh", "Extended", { 0, 2, 4, 6, 7, 9, 11 }, {}, true }
     };
     return qualities;
 }
@@ -133,15 +134,6 @@ const std::vector<Pattern>& patterns()
     return all;
 }
 
-juce::String plainPitchName(int pitchClass, bool flats)
-{
-    static constexpr const char* sharp[] {
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
-    static constexpr const char* flat[] {
-        "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B" };
-    return (flats ? flat : sharp)[pc(pitchClass)];
-}
-
 juce::String validatedTonicName(const juce::String& supplied, int tonicPc)
 {
     static constexpr int naturals[] { 0, 2, 4, 5, 7, 9, 11 };
@@ -162,46 +154,46 @@ juce::String validatedTonicName(const juce::String& supplied, int tonicPc)
     return pc(namedPc) == pc(tonicPc) ? name : juce::String{};
 }
 
+// Use the same letter choices for the chord symbol and its scale degrees.
+int contextDegree(int relative, const ScaleConfig* scale)
+{
+    if (scale != nullptr && scale->intervals.size() == 7)
+        for (int degree = 0; degree < 7; ++degree)
+            if (scale->intervals[(size_t)degree] == relative) return degree;
+    static constexpr int chromatic[] { 0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6 };
+    return chromatic[relative];
+}
+
 juce::String contextPitchName(int pitchClass, int tonicPc,
                               const juce::String& scaleName,
                               const juce::String& explicitTonicName = {})
 {
-    static constexpr int naturals[] { 0, 2, 4, 5, 7, 9, 11 };
     const auto validated = validatedTonicName(explicitTonicName, tonicPc);
-    const juce::String tonicName = validated.isNotEmpty() ? validated
+    const auto tonic = validated.isNotEmpty() ? validated
         : ScaleDefinitions::getPreferredTonicName(tonicPc, scaleName);
-    const juce::String letters = "CDEFGAB";
-    const int tonicLetter = letters.indexOfChar(tonicName[0]);
-    const auto spellDegree = [&](int degree) {
-        const int letter = (tonicLetter + degree) % 7;
-        int accidental = interval(pitchClass, naturals[letter]);
-        if (accidental > 6) accidental -= 12;
-        if (std::abs(accidental) > 6) return juce::String{};
-        juce::String result = letters.substring(letter, letter + 1);
-        if (accidental > 0) result += juce::String::repeatedString("#", accidental);
-        if (accidental < 0) result += juce::String::repeatedString("b", -accidental);
-        return result;
-    };
-    const auto* scale = ScaleDefinitions::findScale(scaleName);
-    if (scale != nullptr && scale->intervals.size() == 7 && tonicLetter >= 0)
-        for (size_t degree = 0; degree < 7; ++degree)
-        {
-            if (pc(tonicPc + scale->intervals[degree]) != pc(pitchClass))
-                continue;
-            const auto name = spellDegree(static_cast<int>(degree));
-            if (name.isNotEmpty()) return name;
-        }
-    // Chromatic roots are spelled to agree with the degree label. In C major,
-    // for example, relative 1 is Db/bII and relative 8 is Ab/bVI.
-    if (tonicLetter >= 0)
-    {
-        static constexpr int chromaticDegreeIndex[] {
-            0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6 };
-        const auto name = spellDegree(chromaticDegreeIndex[interval(pitchClass, tonicPc)]);
-        if (name.isNotEmpty()) return name;
-    }
-    return plainPitchName(pitchClass,
-        tonicName.containsChar('b') || tonicName == "F");
+    const int degree = contextDegree(interval(pitchClass, tonicPc), ScaleDefinitions::findScale(scaleName));
+    return ScaleDefinitions::spellDegree(pitchClass, tonic, degree);
+}
+
+int chordToneDegree(int iv, const juce::String& quality, uint16_t formula)
+{
+    if ((formula & bit(iv)) == 0) return -1;
+    // Differentiate enharmonic functions, e.g. #9 from b3, #11 from b5.
+    static constexpr int degrees[] { 0, 1, 1, 2, 2, 3, 4, 4, 4, 5, 6, 6 };
+    if (iv == 3 && (formula & bit(4))) return 1;
+    if (iv == 6 && quality.contains("#11")) return 3;
+    if (iv == 8 && quality.contains("b13")) return 5;
+    if (iv == 9 && quality == "dim7") return 6;
+    return degrees[iv];
+}
+
+juce::String chordBassName(int bass, int root, const juce::String& rootName,
+                           const juce::String& quality, uint16_t formula,
+                           int key, const juce::String& scale, const juce::String& tonic)
+{
+    const int degree = chordToneDegree(interval(bass, root), quality, formula);
+    return degree < 0 ? contextPitchName(bass, key, scale, tonic)
+                      : ScaleDefinitions::spellDegree(bass, rootName, degree);
 }
 
 ChordFamily familyFor(const juce::String& quality)
@@ -417,7 +409,7 @@ IdentifiedChord ChordClassifier::identifyChord(const std::vector<NoteEvent>& not
 
 std::vector<IdentifiedChordGroup> ChordClassifier::identifyChordGroups(
     const std::vector<NoteEvent>& notes, double barLengthBeats,
-    const std::function<ChordAnalysisContext(double)>& contextAtBeat)
+    const std::function<ChordAnalysisContext(double)>& contextAtBeat, const TrackModel* timeline)
 {
     std::vector<NoteEvent> sounding;
     sounding.reserve(notes.size());
@@ -427,7 +419,7 @@ std::vector<IdentifiedChordGroup> ChordClassifier::identifyChordGroups(
             sounding.push_back(note);
 
     std::vector<IdentifiedChordGroup> results;
-    for (const auto& group : groupSelectedHarmonyNotes(sounding, barLengthBeats))
+    for (const auto& group : groupSelectedHarmonyNotes(sounding, barLengthBeats, timeline))
     {
         if (group.empty()) continue;
         IdentifiedChordGroup result;
@@ -492,8 +484,7 @@ IdentifiedChord ChordClassifier::identifyChordFromPitches(
                 chord.isSlashChord = chord.rootPitchClass != bass;
                 chord.fullName = chord.rootName + "5";
                 if (chord.isSlashChord)
-                    chord.fullName += "/" + contextPitchName(bass, keyTonicPc, scaleName,
-                                                               tonicName);
+                    chord.fullName += "/" + ScaleDefinitions::spellDegree(bass, chord.rootName, 4);
                 chord.confidence = 0.8;
             }
             else
@@ -617,12 +608,11 @@ IdentifiedChord ChordClassifier::identifyChordFromPitches(
             candidate.score = score;
             candidate.omittedIntervals = omitted;
             candidate.addedIntervals = added;
-            candidate.fullName = contextPitchName(root, keyTonicPc, scaleName,
-                                                   tonicName)
-                + suffix(pattern.quality, added, pattern.mask, omitted);
+            const auto rootName = contextPitchName(root, keyTonicPc, scaleName, tonicName);
+            candidate.fullName = rootName + suffix(pattern.quality, added, pattern.mask, omitted);
             if (bass != root)
-                candidate.fullName += "/" + contextPitchName(bass, keyTonicPc,
-                                                                scaleName, tonicName);
+                candidate.fullName += "/" + chordBassName(bass, root, rootName, pattern.quality,
+                                                          pattern.mask, keyTonicPc, scaleName, tonicName);
             ranked.push_back({ std::move(candidate), pattern.mask, actual });
         }
     }
@@ -642,8 +632,10 @@ IdentifiedChord ChordClassifier::identifyChordFromPitches(
                 std::set<int> pcs;
                 for (size_t i = first; i < last; ++i) pcs.insert(pc(sortedPitches[i]));
                 if (pcs.size() != 3) return { -1, {} };
-                for (int candidateRoot : pcs)
+                for (int degree = 0; degree < 12; ++degree)
                 {
+                    const int candidateRoot = pc(keyTonicPc + degree);
+                    if (!pcs.contains(candidateRoot)) continue;
                     uint16_t actual = 0;
                     for (int notePc : pcs) actual |= bit(interval(notePc, candidateRoot));
                     for (const auto& quality : qualityCatalog())
@@ -660,12 +652,11 @@ IdentifiedChord ChordClassifier::identifyChordFromPitches(
                 || lower.first == upper.first) continue;
             const auto layerName = [&](const std::pair<int, juce::String>& layer,
                                        int bassPitch) {
-                juce::String name = contextPitchName(layer.first, keyTonicPc,
-                                                      scaleName, tonicName)
-                    + (layer.second == "Maj" ? juce::String{} : layer.second);
+                const auto rootName = contextPitchName(layer.first, keyTonicPc, scaleName, tonicName);
+                juce::String name = rootName + (layer.second == "Maj" ? juce::String{} : layer.second);
                 if (pc(bassPitch) != layer.first)
-                    name += "/" + contextPitchName(bassPitch, keyTonicPc,
-                                                     scaleName, tonicName);
+                    name += "/" + chordBassName(bassPitch, layer.first, rootName, layer.second,
+                                                bit(interval(bassPitch, layer.first)), keyTonicPc, scaleName, tonicName);
                 return name;
             };
             const auto triadInversion = [](int rootPc, int bassPitch) {
@@ -709,11 +700,12 @@ IdentifiedChord ChordClassifier::identifyChordFromPitches(
         attachNotes(result, pitches, {});
         return result;
     }
-    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+    std::stable_sort(ranked.begin(), ranked.end(), [keyTonicPc](const auto& a, const auto& b) {
         if (a.candidate.score != b.candidate.score)
             return a.candidate.score > b.candidate.score;
         if (a.candidate.rootPitchClass != b.candidate.rootPitchClass)
-            return a.candidate.rootPitchClass < b.candidate.rootPitchClass;
+            return interval(a.candidate.rootPitchClass, keyTonicPc)
+                 < interval(b.candidate.rootPitchClass, keyTonicPc);
         return a.candidate.quality < b.candidate.quality;
     });
 
@@ -801,30 +793,16 @@ juce::String ChordClassifier::computeRomanNumeral(
     static constexpr const char* majorDegrees[] {
         "I", "II", "III", "IV", "V", "VI", "VII" };
     static constexpr int majorIntervals[] { 0, 2, 4, 5, 7, 9, 11 };
-    static constexpr const char* chromaticDegrees[] {
-        "I", "bII", "II", "bIII", "III", "IV",
-        "#IV", "V", "bVI", "VI", "bVII", "VII" };
-    const int relative = interval(rootPc, keyTonicPc);
-    juce::String numeral = chromaticDegrees[relative];
     const auto* scale = ScaleDefinitions::findScale(scaleName);
-    if (scale != nullptr && scale->intervals.size() == 7)
-        for (size_t degree = 0; degree < 7; ++degree)
-        {
-            if (pc(scale->intervals[degree]) != relative) continue;
-            int accidental = relative - majorIntervals[degree];
-            if (accidental > 6) accidental -= 12;
-            if (accidental < -6) accidental += 12;
-            if (std::abs(accidental) <= 2)
-            {
-                numeral.clear();
-                if (accidental < 0)
-                    numeral += juce::String::repeatedString("b", -accidental);
-                if (accidental > 0)
-                    numeral += juce::String::repeatedString("#", accidental);
-                numeral += majorDegrees[degree];
-            }
-            break;
-        }
+    const int relative = interval(rootPc, keyTonicPc);
+    const int degree = contextDegree(relative, scale);
+    const auto alteration = [](int pitch, int index) {
+        int difference = pitch - majorIntervals[index];
+        if (difference > 6) difference -= 12;
+        if (difference < -6) difference += 12;
+        return juce::String::repeatedString(difference < 0 ? "b" : "#", std::abs(difference));
+    };
+    auto numeral = alteration(relative, degree) + majorDegrees[degree];
 
     const bool minor = quality.startsWith("m") && !quality.startsWith("maj");
     const bool diminished = quality == "dim" || quality == "dim7"
@@ -844,9 +822,15 @@ juce::String ChordClassifier::computeRomanNumeral(
     if (pc(bassPc) != pc(rootPc))
     {
         const int bassRelative = interval(bassPc, keyTonicPc);
-        static constexpr const char* degreeNumbers[] {
-            "1", "b2", "2", "b3", "3", "4", "#4", "5", "b6", "6", "b7", "7" };
-        numeral += "/" + juce::String(degreeNumbers[bassRelative]);
+        int bassDegree = contextDegree(bassRelative, scale);
+        for (const auto& pattern : patterns())
+            if (pattern.quality == quality)
+            {
+                const int offset = chordToneDegree(interval(bassPc, rootPc), quality, pattern.mask);
+                if (offset >= 0) bassDegree = (degree + offset) % 7;
+                break;
+            }
+        numeral += "/" + alteration(bassRelative, bassDegree) + juce::String(bassDegree + 1);
     }
     return numeral;
 }

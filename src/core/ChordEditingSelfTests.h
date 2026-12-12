@@ -506,6 +506,79 @@ inline int runChordEditingSelfTests()
     check("malformed custom seven-note mode is rejected",
           !broken.succeeded() && broken.changedNotes.empty()
           && ChordEditing::borrowedChordName(0, "Broken Borrowing Mode", 0, false).isEmpty());
+
+    model.setAllNotes({ note(501, 60, 0.0), note(502, 64, 0.5), note(503, 67, 1.0) });
+    const auto invUp1 = ChordEditing::changeVoicing(model, tracks,
+        model.getSelectedNotes(), ChordShapeVoicing::InvertUp);
+    const auto invUp1Notes = transformed(model.getSelectedNotes(), invUp1);
+    check("invert up raises lowest voice above highest while keeping timing",
+          invUp1.succeeded() && invUp1.groups.size() == 1
+          && invUp1.groups[0].target == "C/E"
+          && invUp1Notes[0].pitch == 72 && invUp1Notes[1].pitch == 64 && invUp1Notes[2].pitch == 67
+          && invUp1Notes[0].startBeat == 0.0 && invUp1Notes[1].startBeat == 0.5 && invUp1Notes[2].startBeat == 1.0);
+
+    model.setAllNotes(invUp1Notes);
+    const auto invUp2 = ChordEditing::changeVoicing(model, tracks,
+        model.getSelectedNotes(), ChordShapeVoicing::InvertUp);
+    const auto invUp2Notes = transformed(model.getSelectedNotes(), invUp2);
+    check("second invert up creates second inversion",
+          invUp2.succeeded() && invUp2.groups[0].target == "C/G"
+          && invUp2Notes[0].pitch == 72 && invUp2Notes[1].pitch == 76 && invUp2Notes[2].pitch == 67);
+
+    model.setAllNotes(invUp1Notes);
+    const auto invDown = ChordEditing::changeVoicing(model, tracks,
+        model.getSelectedNotes(), ChordShapeVoicing::InvertDown);
+    const auto invDownNotes = transformed(model.getSelectedNotes(), invDown);
+    check("invert down restores root position",
+          invDown.succeeded() && invDown.groups[0].target == "C"
+          && invDownNotes[0].pitch == 60 && invDownNotes[1].pitch == 64 && invDownNotes[2].pitch == 67);
+
+    model.setAllNotes({ note(504, 60, 0.0), note(505, 64, 0.0), note(506, 67, 0.0), note(507, 60, 4.0) });
+    const auto repeatedInv = ChordEditing::changeVoicing(model, tracks,
+        model.getSelectedNotes(), ChordShapeVoicing::InvertUp);
+    const auto repeatedInvNotes = transformed(model.getSelectedNotes(), repeatedInv);
+    check("invert up moves repeated occurrences of the lowest voice",
+          repeatedInv.succeeded() && repeatedInvNotes[0].pitch == 72 && repeatedInvNotes[3].pitch == 72);
+
+    {
+        MidiModel source;
+        TrackModel timeline;
+        timeline.setModeTrackOverrideEnabled(true);
+        std::vector<NoteEvent> repeated;
+        for (int group = 0; group < 16; ++group)
+            for (int pitch : { 60, 64, 67, 71 })
+            {
+                auto n = note(2000 + (int)repeated.size(), pitch, group);
+                n.velocity = 0.35f + 0.01f * group;
+                n.lengthBeats = 0.25 + 0.01 * group;
+                n.isMuted = (group % 3 == 1);
+                n.midiChannel = 1 + group;
+                repeated.push_back(n);
+            }
+        const auto borrow = [&](const auto& group) {
+            return ChordEditing::borrow(source, timeline, group, 0, "Ionian (Natural Major)",
+                0, "Aeolian (Natural Minor)", ModeBorrowingStyle::SameTonic, 0, true);
+        };
+        const auto batch = borrow(repeated);
+        bool identical = batch.succeeded() && batch.groups.size() == 16;
+        std::vector<NoteEvent> individuallyChanged;
+        for (size_t i = 0; identical && i < 16; ++i)
+        {
+            auto group = repeated.begin() + (std::ptrdiff_t)(4 * i);
+            const auto single = borrow(std::vector<NoteEvent>(group, group + 4));
+            identical &= single.succeeded() && single.groups.size() == 1
+                && batch.groups[i].beat == (double)i && batch.groups[i].sourceMode == single.groups[0].sourceMode
+                && batch.groups[i].targetMode == single.groups[0].targetMode
+                && batch.groups[i].target == single.groups[0].target;
+            individuallyChanged.insert(individuallyChanged.end(), single.changedNotes.begin(), single.changedNotes.end());
+        }
+        check("reused voicings match per-group results across mode changes and retain all event metadata",
+              identical && !batch.changedNotes.empty() && batch.groups[0].sourceMode != batch.groups[8].sourceMode
+              && std::equal(batch.changedNotes.begin(), batch.changedNotes.end(),
+                    individuallyChanged.begin(), individuallyChanged.end(),
+                    [](const auto& a, const auto& b) { return a.sameContent(b) && a.isSelected == b.isSelected; }));
+    }
+
     return failures == 0 ? 0 : 1;
 }
 

@@ -3,6 +3,7 @@
 #include <juce_core/juce_core.h>
 #include <juce_graphics/juce_graphics.h>
 #include <juce_data_structures/juce_data_structures.h>
+#include <juce_audio_basics/juce_audio_basics.h>
 #include "ScaleDefinitions.h"
 #include <vector>
 #include <set>
@@ -77,11 +78,20 @@ struct NoteEvent
     float velocity = 0.8f;      // 0.0f - 1.0f
     bool isSelected = false;
     bool isMuted = false;
+    int midiChannel = 0;        // Imported SMF channel 1..16; zero uses the track default.
 
     bool operator==(const NoteEvent& other) const { return id == other.id; }
+
+    bool sameContent(const NoteEvent& other) const
+    {
+        return id == other.id && pitch == other.pitch && startBeat == other.startBeat
+            && lengthBeats == other.lengthBeats && velocity == other.velocity
+            && isMuted == other.isMuted && midiChannel == other.midiChannel;
+    }
 };
 
 class TrackModel;
+class Track;
 
 class MidiModel
 {
@@ -123,7 +133,8 @@ public:
     juce::String getScaleName() const               { return currentScaleName; }
     void setScaleName(const juce::String& name);
 
-    KeyLayout getEffectiveLayoutAtBeat(double beat, const class TrackModel* trackModel = nullptr) const;
+    KeyLayout getEffectiveLayoutAtBeat(double beat, const TrackModel* trackModel = nullptr,
+                                       const Track* source = nullptr) const;
 
     double getLoopStart() const         { return loopStartBeat.load(); }
     double getLoopEnd() const           { return loopEndBeat.load(); }
@@ -150,10 +161,14 @@ public:
     void togglePlayheadFollow();
 
     double getSnapBeatInterval() const;
-    double quantizeBeat(double beat) const;
-    double snapBeatToCellStart(double beat) const;
+    double getSnapBeatIntervalAt(double beat, const TrackModel& timeline) const;
+    double quantizeBeat(double beat, const TrackModel* timeline = nullptr) const;
+    double snapBeatToCellStart(double beat, const TrackModel* timeline = nullptr) const;
 
     // Note operations
+    // Only used by the model-only SMF interface. In a project these events
+    // belong to their source clip and must not follow the active editor.
+    std::vector<juce::MidiMessage> standaloneMidiEvents;
     const std::vector<NoteEvent>& getNotes() const { return notes; }
     std::vector<NoteEvent>& getNotes()             { return notes; }
 
@@ -205,6 +220,7 @@ public:
 
     // Clipboard & Editing
     void copySelectedNotes();
+    bool hasCopiedNotes() const { return !clipboardNotes.empty(); }
     void pasteNotes(double targetBeat, juce::UndoManager* um = nullptr, double clipStart = -1.0, double clipEnd = -1.0, TrackModel* tm = nullptr);
     void duplicateSelectedNotes(juce::UndoManager* um = nullptr, double clipStart = -1.0, double clipEnd = -1.0, TrackModel* tm = nullptr);
     void deleteSelectedNotes(juce::UndoManager* um = nullptr, TrackModel* tm = nullptr);
@@ -219,7 +235,7 @@ private:
 
     std::atomic<double> loopStartBeat { 0.0 };
     std::atomic<double> loopEndBeat { 16.0 };
-    std::atomic<bool> loopEnabled { true };
+    std::atomic<bool> loopEnabled { false };
 
     ToolType currentTool = ToolType::Select;
     SnapDivision snapDiv = SnapDivision::Sixteenth;

@@ -2,6 +2,8 @@
 #include "TrackModel.h"
 #include "PluginPersistence.h"
 #include "UndoActions.h"
+#include <juce_cryptography/juce_cryptography.h>
+#include <bitset>
 #include <cmath>
 #include <deque>
 #include <map>
@@ -23,41 +25,139 @@ static int pitchClassFromName(const juce::String& name)
     return 0;
 }
 
-bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFile, const TrackModel* trackModel)
+static juce::Array<juce::var> encodeNotes(const std::vector<NoteEvent>& notes)
 {
+    juce::Array<juce::var> result;
+    for (const auto& note : notes)
+    {
+        auto item = std::make_unique<juce::DynamicObject>();
+        item->setProperty("id", (juce::int64)note.id);
+        item->setProperty("pitch", note.pitch);
+        item->setProperty("startBeat", note.startBeat);
+        item->setProperty("lengthBeats", note.lengthBeats);
+        item->setProperty("velocity", note.velocity);
+        item->setProperty("muted", note.isMuted);
+        if (note.midiChannel != 0) item->setProperty("midiChannel", note.midiChannel);
+        result.add(juce::var(item.release()));
+    }
+    return result;
+}
+
+static NoteEvent decodeNote(const juce::DynamicObject& obj)
+{
+    NoteEvent n;
+    n.id = (juce::int64)obj.getProperty("id");
+    n.pitch = obj.getProperty("pitch");
+    n.startBeat = obj.getProperty("startBeat");
+    n.lengthBeats = obj.getProperty("lengthBeats");
+    n.velocity = (float)(double)obj.getProperty("velocity");
+    n.isMuted = obj.getProperty("muted");
+    n.midiChannel = obj.hasProperty("midiChannel") ? (int)obj.getProperty("midiChannel") : 0;
+    return n;
+}
+
+// Only these fixed-size MIDI messages are stored. No SysEx or arbitrary blobs.
+static bool isPreservedMessage(const juce::uint8* bytes, int size)
+{
+    if (size == 5)
+        return bytes[0] == 0xff && bytes[1] == 0x59 && bytes[2] == 2
+            && (bytes[3] <= 7 || bytes[3] >= 249) && bytes[4] <= 1;
+    if (size < 2 || bytes[1] >= 128) return false;
+    const int kind = bytes[0] & 0xf0;
+    if (size == 2) return kind == 0xc0 || kind == 0xd0;
+    return size == 3 && bytes[2] < 128 && (kind == 0xa0 || kind == 0xb0 || kind == 0xe0);
+}
+
+static void encodeMidiEvents(juce::DynamicObject& target, const std::vector<juce::MidiMessage>& events)
+{
+    if (events.empty()) return;
+    juce::Array<juce::var> rows;
+    for (const auto& event : events)
+    {
+        juce::Array<juce::var> row;
+        row.add(event.getTimeStamp());
+        for (int i = 0; i < event.getRawDataSize(); ++i) row.add((int)event.getRawData()[i]);
+        rows.add(row);
+    }
+    target.setProperty("midiEvents", rows);
+}
+
+static bool decodeMidiEvents(const juce::DynamicObject& source, std::vector<juce::MidiMessage>& events)
+{
+    if (!source.hasProperty("midiEvents")) return true;
+    const auto* rows = source.getProperty("midiEvents").getArray();
+    if (rows == nullptr) return false;
+    for (const auto& value : *rows)
+    {
+        const auto* row = value.getArray();
+        if (row == nullptr || row->size() < 3 || row->size() > 6) return false;
+        const auto& stamp = row->getReference(0);
+        if (!(stamp.isInt() || stamp.isInt64() || stamp.isDouble())
+            || !std::isfinite((double)stamp) || (double)stamp < 0 || (double)stamp > 1.0e9) return false;
+        juce::uint8 bytes[5] {};
+        for (int i = 1; i < row->size(); ++i)
+        {
+            const auto& byte = row->getReference(i);
+            if (!byte.isInt() || (int)byte < 0 || (int)byte > 255) return false;
+            bytes[i - 1] = (juce::uint8)(int)byte;
+        }
+        if (!isPreservedMessage(bytes, row->size() - 1)) return false;
+        events.emplace_back(bytes, row->size() - 1, (double)stamp);
+    }
+    return true;
+}
+
+// The saved document and the dirty check share all musical, mixer and plug-in
+// fields. Only navigation state and the editor's duplicate clip are transient.
+static juce::var projectDocument(const MidiModel& model, const juce::File* targetFile, const TrackModel* trackModel)
+{
+    const bool saving = targetFile != nullptr;
     auto obj = std::make_unique<juce::DynamicObject>();
-    obj->setProperty("version", 5);
+    obj->setProperty("version", 6);
     obj->setProperty("bpm", model.getBpm());
     obj->setProperty("timeSigNum", model.getTimeSigNumerator());
     obj->setProperty("timeSigDenom", model.getTimeSigDenominator());
     obj->setProperty("keyRoot", model.getKeySignature().rootPitchClass);
     obj->setProperty("keyScale", (int)model.getKeySignature().scale);
     obj->setProperty("scaleName", model.getScaleName());
-    obj->setProperty("coloringMode", (int)model.getColoringMode());
+    juce::Array<juce::var> customScales;
+    for (const auto& scale : ScaleDefinitions::getAllScales())
+    {
+        if (scale.category != "Custom") continue;
+        auto item = std::make_unique<juce::DynamicObject>();
+        item->setProperty("name", scale.name);
+        juce::Array<juce::var> intervals, degrees;
+        for (const auto interval : scale.intervals) intervals.add(interval);
+        for (const auto& degree : scale.degrees) degrees.add(degree);
+        item->setProperty("intervals", intervals);
+        item->setProperty("degrees", degrees);
+        customScales.add(juce::var(item.release()));
+    }
+    if (!customScales.isEmpty()) obj->setProperty("customScales", customScales);
+    if (saving) obj->setProperty("coloringMode", (int)model.getColoringMode());
     obj->setProperty("loopStart", model.getLoopStart());
     obj->setProperty("loopEnd", model.getLoopEnd());
     obj->setProperty("loopEnabled", model.isLoopEnabled());
 
-    juce::Array<juce::var> notesArray;
-    for (const auto& note : model.getNotes())
-    {
-        auto nObj = std::make_unique<juce::DynamicObject>();
-        nObj->setProperty("id", (juce::int64)note.id);
-        nObj->setProperty("pitch", note.pitch);
-        nObj->setProperty("startBeat", note.startBeat);
-        nObj->setProperty("lengthBeats", note.lengthBeats);
-        nObj->setProperty("velocity", note.velocity);
-        nObj->setProperty("muted", note.isMuted);
-        notesArray.add(juce::var(nObj.release()));
-    }
-    obj->setProperty("notes", notesArray);
+    const auto* active = trackModel != nullptr ? trackModel->getActiveClip() : nullptr;
+    const bool mirrored = !saving && active != nullptr
+        && std::equal(model.getNotes().begin(), model.getNotes().end(), active->notes.begin(), active->notes.end(),
+            [](const NoteEvent& a, const NoteEvent& b) { return a.sameContent(b); });
+    if (!mirrored && (saving || active != nullptr || !model.getNotes().empty()))
+        obj->setProperty("notes", encodeNotes(saving && active ? active->notes : model.getNotes()));
+    if (trackModel == nullptr) encodeMidiEvents(*obj, model.standaloneMidiEvents);
 
     if (trackModel != nullptr)
     {
-        obj->setProperty("activeTrackId", trackModel->getActiveTrackId());
-        obj->setProperty("activeClipId", (juce::int64)trackModel->getActiveClipId());
+        if (saving)
+        {
+            obj->setProperty("activeTrackId", trackModel->getActiveTrackId());
+            if (const auto* source = trackModel->getAnalysisInstrumentTrack())
+                obj->setProperty("lastInstrumentId", source->getId());
+        }
+        if (saving) obj->setProperty("activeClipId", (juce::int64)trackModel->getActiveClipId());
         obj->setProperty("barNumberOffset", trackModel->getBarNumberOffset());
-        obj->setProperty("chordDisplayMode", (int)trackModel->getChordDisplayMode());
+        if (saving) obj->setProperty("chordDisplayMode", (int)trackModel->getChordDisplayMode());
         obj->setProperty("defaultTimeSigNum", trackModel->getDefaultTimeSigNumerator());
         obj->setProperty("defaultTimeSigDenom", trackModel->getDefaultTimeSigDenominator());
 
@@ -65,7 +165,7 @@ bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFi
         for (const auto& trk : trackModel->getTracks())
         {
             if (trk->getAssignedVstState().getSize() > 128u * 1024u * 1024u)
-                return false; // Do not overwrite a project with state the reader cannot restore.
+                return {}; // Do not overwrite a project with state the reader cannot restore.
             auto tObj = std::make_unique<juce::DynamicObject>();
             tObj->setProperty("id", trk->getId());
             tObj->setProperty("name", trk->getName());
@@ -74,12 +174,15 @@ bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFi
             tObj->setProperty("muted", trk->isMuted());
             tObj->setProperty("solo", trk->isSolo());
             tObj->setProperty("locked", trk->isLocked());
+            if (trk->hasUneditedExampleHarmony() || std::any_of(trk->getChords().begin(),
+                trk->getChords().end(), [&](const auto& chord) { return trk->isExampleChord(chord); }))
+                tObj->setProperty("exampleHarmony", true);
             tObj->setProperty("harmonizeEnabled", trk->isHarmonizeEnabled());
             tObj->setProperty("volume", trk->getVolume());
             tObj->setProperty("pan", trk->getPan());
             tObj->setProperty("parentTrackId", trk->getParentTrackId());
             tObj->setProperty("parentFolderId", trk->getParentFolderId());
-            tObj->setProperty("folderCollapsed", trk->isFolderCollapsed());
+            if (saving) tObj->setProperty("folderCollapsed", trk->isFolderCollapsed());
             tObj->setProperty("folderNotes", trk->getFolderNotes());
             tObj->setProperty("hasAuxMarkerTrack", trk->hasAuxiliaryMarkerTrack());
             tObj->setProperty("assignedVstName", trk->getAssignedVstName());
@@ -100,19 +203,8 @@ bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFi
                 cObj->setProperty("hasCustomColor", clip.hasCustomColor);
                 cObj->setProperty("muted", clip.isMuted);
 
-                juce::Array<juce::var> clipNotesArr;
-                for (const auto& cn : clip.notes)
-                {
-                    auto cnObj = std::make_unique<juce::DynamicObject>();
-                    cnObj->setProperty("id", (juce::int64)cn.id);
-                    cnObj->setProperty("pitch", cn.pitch);
-                    cnObj->setProperty("startBeat", cn.startBeat);
-                    cnObj->setProperty("lengthBeats", cn.lengthBeats);
-                    cnObj->setProperty("velocity", cn.velocity);
-                    cnObj->setProperty("muted", cn.isMuted);
-                    clipNotesArr.add(juce::var(cnObj.release()));
-                }
-                cObj->setProperty("notes", clipNotesArr);
+                cObj->setProperty("notes", encodeNotes(clip.notes));
+                encodeMidiEvents(*cObj, clip.midiEvents);
                 clipsArray.add(juce::var(cObj.release()));
             }
             tObj->setProperty("clips", clipsArray);
@@ -123,8 +215,9 @@ bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFi
                 auto cObj = std::make_unique<juce::DynamicObject>();
                 cObj->setProperty("id", (juce::int64)clip.id);
                 cObj->setProperty("name", clip.name);
-                cObj->setProperty("sourcePath", juce::File(clip.sourcePath)
-                    .getRelativePathFrom(targetFile.getParentDirectory()));
+                if (saving)
+                    cObj->setProperty("sourcePath", juce::File(clip.sourcePath)
+                        .getRelativePathFrom(targetFile->getParentDirectory()));
                 cObj->setProperty("absolutePath", clip.sourcePath);
                 cObj->setProperty("startBeat", clip.startBeat);
                 cObj->setProperty("lengthBeats", clip.lengthBeats);
@@ -208,6 +301,8 @@ bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFi
                 tsObj->setProperty("startBeat", ts.startBeat);
                 tsObj->setProperty("numerator", ts.numerator);
                 tsObj->setProperty("denominator", ts.denominator);
+                tsObj->setProperty("clocksPerClick", ts.clocksPerClick);
+                tsObj->setProperty("thirtySecondsPerQuarter", ts.thirtySecondsPerQuarter);
                 tsObj->setProperty("lengthBeats", ts.lengthBeats);
                 tsObj->setProperty("color", ts.color.toDisplayString(true));
                 timeSigsArray.add(juce::var(tsObj.release()));
@@ -231,13 +326,30 @@ bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFi
         }
         obj->setProperty("tracks", tracksArray);
         obj->setProperty("modeTrackOverrideEnabled", trackModel->isModeTrackOverrideEnabled());
-        juce::Array<juce::var> visibleTrkIds;
-        for (int id : trackModel->getPianoRollVisibleTrackIds())
-            visibleTrkIds.add(id);
-        obj->setProperty("pianoRollVisibleTrackIds", visibleTrkIds);
+        if (saving)
+        {
+            juce::Array<juce::var> visibleTrkIds;
+            for (int id : trackModel->getPianoRollVisibleTrackIds())
+                visibleTrkIds.add(id);
+            obj->setProperty("pianoRollVisibleTrackIds", visibleTrkIds);
+        }
     }
 
-    juce::var rootVar(obj.release());
+    return juce::var(obj.release());
+}
+
+juce::String ProjectFile::contentDigest(const MidiModel& model, const TrackModel& tracks)
+{
+    auto doc = projectDocument(model, nullptr, &tracks);
+    if (!doc.isObject()) return {};
+    const auto json = juce::JSON::toString(doc, true);
+    return juce::SHA256(json.toRawUTF8(), json.getNumBytesAsUTF8()).toHexString();
+}
+
+bool ProjectFile::saveProject(const MidiModel& model, const juce::File& targetFile, const TrackModel* trackModel)
+{
+    auto rootVar = projectDocument(model, &targetFile, trackModel);
+    if (!rootVar.isObject()) return false;
     auto jsonString = juce::JSON::toString(rootVar, true);
     if (jsonString.getNumBytesAsUTF8() > maxProjectFileBytes)
         return false;
@@ -301,6 +413,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
         if (!finiteFields(note, { "id", "pitch", "startBeat", "lengthBeats", "velocity" })
             || !integralField(note, "id", 0.0, 9.0e15)
             || !integralField(note, "pitch", 0.0, 127.0)
+            || !integralField(note, "midiChannel", 0.0, 16.0)
             || !note->hasProperty("pitch") || !note->hasProperty("startBeat")
             || !note->hasProperty("lengthBeats") || !note->hasProperty("velocity"))
             return false;
@@ -330,7 +443,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                              "defaultTimeSigNum", "defaultTimeSigDenom", "chordDisplayMode" })
         || !objectArray(obj, "notes") || !objectArray(obj, "tracks"))
         return false;
-    for (const auto& field : { std::tuple { "version", 0.0, 5.0 },
+    for (const auto& field : { std::tuple { "version", 0.0, 6.0 },
                                { "timeSigNum", 1.0, 1024.0 }, { "timeSigDenom", 1.0, 1024.0 },
                                { "defaultTimeSigNum", 1.0, 1024.0 }, { "defaultTimeSigDenom", 1.0, 1024.0 },
                                { "keyRoot", 0.0, 11.0 }, { "keyScale", 0.0, 8.0 },
@@ -467,6 +580,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
     if (obj->hasProperty("timeSigNum") && obj->hasProperty("timeSigDenom"))
         loadedModel.setTimeSignature(obj->getProperty("timeSigNum"), obj->getProperty("timeSigDenom"));
 
+    loadedTracks.setDefaultTimeSignature(loadedModel.getTimeSigNumerator(), loadedModel.getTimeSigDenominator());
     if (obj->hasProperty("keyRoot") && obj->hasProperty("keyScale"))
     {
         KeySignature ks;
@@ -496,29 +610,17 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
 
     std::vector<NoteEvent> loadedNotes;
     if (auto* arr = obj->getProperty("notes").getArray())
-    {
         for (const auto& noteVar : *arr)
-        {
-            if (auto* nObj = noteVar.getDynamicObject())
-            {
-                NoteEvent n;
-                n.id = static_cast<int64_t>(static_cast<juce::int64>(nObj->getProperty("id")));
-                n.pitch = std::clamp((int)nObj->getProperty("pitch"), 0, 127);
-                n.startBeat = std::max(0.0, (double)nObj->getProperty("startBeat"));
-                n.lengthBeats = std::max(0.001, (double)nObj->getProperty("lengthBeats"));
-                n.velocity = std::clamp((float)(double)nObj->getProperty("velocity"), 0.01f, 1.0f);
-                n.isMuted = nObj->getProperty("muted");
-                n.isSelected = false;
-                loadedNotes.push_back(n);
-            }
-        }
-    }
-
+            loadedNotes.push_back(decodeNote(*noteVar.getDynamicObject()));
     loadedModel.setAllNotes(loadedNotes, false);
+    if (!decodeMidiEvents(*obj, loadedModel.standaloneMidiEvents)) return false;
 
-    if (loadedTrackModel != nullptr && obj->hasProperty("tracks"))
+    const auto* trackRows = obj->getProperty("tracks").getArray();
+    const bool modelOnly = !trackRows || (trackRows->isEmpty() && !loadedNotes.empty());
+    if (loadedTrackModel != nullptr && !modelOnly)
     {
         loadedTrackModel->getTracks().clear();
+        loadedTrackModel->lastInstrumentId = -1;
 
         if (obj->hasProperty("barNumberOffset"))
             loadedTrackModel->setBarNumberOffset(obj->getProperty("barNumberOffset"));
@@ -558,6 +660,9 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                     }
 
                     auto newTrk = std::make_unique<Track>(tid, tname, ttype);
+                    newTrk->initialHarmony = (int)obj->getProperty("version") >= 6
+                        && tObj->getProperty("exampleHarmony").isBool()
+                        && (bool)tObj->getProperty("exampleHarmony");
                     if (tObj->hasProperty("color"))
                         newTrk->setColor(juce::Colour::fromString(tObj->getProperty("color").toString()));
                     if (tObj->hasProperty("muted"))
@@ -613,24 +718,21 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                                 clip.isMuted = cObj->hasProperty("muted") ? (bool)cObj->getProperty("muted") : false;
 
                                 if (auto* cnArr = cObj->getProperty("notes").getArray())
-                                {
                                     for (const auto& cnVar : *cnArr)
                                     {
-                                        if (auto* cnObj = cnVar.getDynamicObject())
-                                        {
-                                            NoteEvent cn;
-                                            cn.id = static_cast<int64_t>(static_cast<juce::int64>(cnObj->getProperty("id")));
-                                            loadedModel.ensureNextNoteIdAbove(cn.id);
-                                            cn.pitch = std::clamp((int)cnObj->getProperty("pitch"), 0, 127);
-                                            cn.startBeat = std::max(0.0, (double)cnObj->getProperty("startBeat"));
-                                            cn.lengthBeats = std::max(0.001, (double)cnObj->getProperty("lengthBeats"));
-                                            cn.velocity = std::clamp((float)(double)cnObj->getProperty("velocity"), 0.01f, 1.0f);
-                                            cn.isMuted = cnObj->getProperty("muted");
-                                            cn.isSelected = false;
-                                            clip.notes.push_back(cn);
-                                        }
+                                        auto note = decodeNote(*cnVar.getDynamicObject());
+                                        loadedModel.ensureNextNoteIdAbove(note.id);
+                                        clip.notes.push_back(note);
                                     }
-                                }
+                                // A legacy editor copy belongs only to the explicitly named
+                                // part when that part has no note field. An empty array is
+                                // an intentional deletion, even if the editor cache is stale.
+                                if (!cObj->hasProperty("notes") && (int)obj->getProperty("version") < 6
+                                    && ttype == TrackType::Instrument && obj->hasProperty("activeClipId")
+                                    && tid == (int)obj->getProperty("activeTrackId")
+                                    && clip.id == (juce::int64)obj->getProperty("activeClipId"))
+                                    clip.notes = loadedNotes;
+                                if (!decodeMidiEvents(*cObj, clip.midiEvents)) return false;
                                 newTrk->addClip(clip);
                             }
                         }
@@ -744,8 +846,14 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                                 TimeSignatureEvent ts;
                                 ts.id = static_cast<int64_t>(static_cast<juce::int64>(tsObj->getProperty("id")));
                                 ts.startBeat = tsObj->getProperty("startBeat");
-                                ts.numerator = tsObj->getProperty("numerator");
-                                ts.denominator = tsObj->getProperty("denominator");
+                                if (tsObj->hasProperty("numerator")) ts.numerator = tsObj->getProperty("numerator");
+                                if (tsObj->hasProperty("denominator")) ts.denominator = tsObj->getProperty("denominator");
+                                if (!integralField(tsObj, "clocksPerClick", 0, 255)
+                                    || !integralField(tsObj, "thirtySecondsPerQuarter", 0, 255)) return false;
+                                if (tsObj->hasProperty("clocksPerClick"))
+                                    ts.clocksPerClick = tsObj->getProperty("clocksPerClick");
+                                if (tsObj->hasProperty("thirtySecondsPerQuarter"))
+                                    ts.thirtySecondsPerQuarter = tsObj->getProperty("thirtySecondsPerQuarter");
                                 if (tsObj->hasProperty("lengthBeats"))
                                     ts.lengthBeats = tsObj->getProperty("lengthBeats");
                                 else
@@ -766,7 +874,7 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
                                 TempoEvent tempo;
                                 tempo.id = static_cast<int64_t>(static_cast<juce::int64>(tempoObj->getProperty("id")));
                                 tempo.startBeat = tempoObj->getProperty("startBeat");
-                                tempo.bpm = tempoObj->getProperty("bpm");
+                                if (tempoObj->hasProperty("bpm")) tempo.bpm = tempoObj->getProperty("bpm");
                                 tempo.type = (TempoTransitionType)(int)tempoObj->getProperty("type");
                                 if (tempoObj->hasProperty("color"))
                                     tempo.color = juce::Colour::fromString(tempoObj->getProperty("color").toString());
@@ -782,6 +890,14 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
 
         loadedTrackModel->repairFolderHierarchy();
 
+        if (obj->hasProperty("lastInstrumentId"))
+        {
+            if (!integralField(obj, "lastInstrumentId", 1.0, maxImportedTrackId)) return false;
+            const int id = obj->getProperty("lastInstrumentId");
+            if (const auto* track = loadedTrackModel->getTrackById(id);
+                track && track->getType() == TrackType::Instrument)
+                loadedTrackModel->lastInstrumentId = id;
+        }
         if (obj->hasProperty("activeTrackId"))
             loadedTrackModel->setActiveTrackId(obj->getProperty("activeTrackId"));
         if (obj->hasProperty("activeClipId"))
@@ -796,34 +912,278 @@ bool ProjectFile::loadProject(MidiModel& model, const juce::File& sourceFile, Tr
         }
     }
 
-    if (trackModel != nullptr && obj->hasProperty("tracks"))
+    // Parse the complete dictionary before publishing it. Invalid files cannot
+    // leave a half-installed scale or replace the currently open project.
+    std::vector<ScaleConfig> definitions;
+    if (!objectArray(obj, "customScales")) return false;
+    if (auto* scales = obj->getProperty("customScales").getArray())
+        for (const auto& entry : *scales)
+        {
+            const auto& item = *entry.getDynamicObject();
+            const auto* intervals = item.getProperty("intervals").getArray();
+            const auto* degrees = item.getProperty("degrees").getArray();
+            if (!item.getProperty("name").isString() || !intervals || intervals->size() > 12
+                || !degrees || degrees->size() > 12) return false;
+            ScaleConfig scale { item.getProperty("name").toString(), "Custom", {}, {} };
+            for (const auto& i : *intervals)
+            {
+                if (!i.isInt()) return false;
+                scale.intervals.push_back((int)i);
+            }
+            for (const auto& label : *degrees)
+            {
+                if (!label.isString()) return false;
+                scale.degrees.push_back(label.toString());
+            }
+            definitions.push_back(std::move(scale));
+        }
+    if (!ScaleDefinitions::replaceCustomScales(definitions)) return false;
+    if (trackModel != nullptr)
+    {
+        // Older model-only projects still replace the whole document.
+        if (modelOnly)
+        {
+            loadedTracks.setTransportMeter(loadedModel, 0.0, loadedModel.getTimeSigNumerator(),
+                                           loadedModel.getTimeSigDenominator());
+            loadedTracks.syncActiveClipNotes(loadedModel.getNotes());
+            if (auto* clip = loadedTracks.getActiveClip()) clip->midiEvents = loadedModel.standaloneMidiEvents;
+            if (!loadedModel.getNotes().empty())
+            {
+                loadedTracks.getChordTrack()->getChords().clear();
+                loadedTracks.getModeTrack()->getModes().clear();
+            }
+        }
         trackModel->replaceProjectData(loadedTracks);
+        if (const auto* clip = trackModel->getActiveClip())
+            loadedModel.setAllNotes(clip->notes, false);
+        else
+            loadedModel.clearAllNotes(false);
+    }
     model.replaceProjectData(loadedModel);
     return true;
 }
 
 //==============================================================================
-bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, TrackModel* trackModel)
+namespace
 {
+struct ParsedMidiTrack
+{
+    juce::String name;
+    std::vector<NoteEvent> notes;
+    double maxBeat = 0.0;
+    std::vector<juce::MidiMessage> events;
+};
+
+// Preserve authored, locked and unmarked legacy timelines. Remove intact
+// factory examples in the very same transaction as the incoming music.
+void appendExampleCleanup(CompoundUndoAction& edits, TrackModel& tracks)
+{
+    if (auto* t = tracks.getChordTrack(); t && !t->isLocked() && t->hasUneditedExampleHarmony())
+        edits.addAction(new ModifyChordsUndoAction(tracks, t->getId(), t->getChords(), {}, "Import MIDI File"));
+    if (auto* t = tracks.getModeTrack(); t && !t->isLocked() && t->hasUneditedExampleHarmony())
+        edits.addAction(new ModifyModesUndoAction(tracks, t->getId(), t->getModes(), {}, "Import MIDI File"));
+}
+
+// Only the tracks introduced by this import and the timelines it actually
+// changes participate in undo. Existing instruments stay alive throughout.
+class ImportMidiAction final : public juce::UndoableAction
+{
+public:
+    ImportMidiAction(MidiModel& m, TrackModel& t, std::vector<ParsedMidiTrack> parts,
+                     std::vector<TempoEvent> tempos, std::vector<TimeSignatureEvent> signatures)
+        : model(m), tracks(t), pending(std::move(parts)), tempoEvents(std::move(tempos)),
+          meterEvents(std::move(signatures)), changeTempo(!tempoEvents.empty()),
+          changeMeter(!meterEvents.empty()), originalTrack(t.getActiveTrackId()),
+          originalClip(t.getActiveClipId())
+    {
+        if (changeTempo && tempoEvents.front().startBeat == 0.0)
+            bpm = tempoEvents.front().bpm;
+        if (changeMeter && meterEvents.front().startBeat == 0.0)
+        {
+            numerator = meterEvents.front().numerator;
+            denominator = meterEvents.front().denominator;
+        }
+        defaultNum = numerator;
+        defaultDen = denominator;
+        const auto* active = tracks.getTrackById(originalTrack);
+        removePlaceholder = !pending.empty() && model.getNotes().empty()
+            && active != nullptr && active->isBlankPianoPlaceholder()
+            && std::none_of(t.getTracks().begin(), t.getTracks().end(), [&](const auto& track) {
+                return track.get() != active && (track->getType() == TrackType::Instrument
+                    || track->getParentTrackId() == originalTrack);
+            });
+    }
+
+    bool perform() override
+    {
+        if (removePlaceholder)
+        {
+            placeholder = tracks.extractTrack(originalTrack, placeholderIndex);
+            if (!placeholder) return false;
+        }
+        if (added.empty())
+        {
+            if (changeTempo && !tracks.getTempoTrack()) add("Tempo Track", TrackType::Tempo);
+            if (changeMeter && !tracks.getTimeSignatureTrack()) add("Time Signature", TrackType::TimeSignature);
+            swapTiming();
+
+            int64_t clipId = 0;
+            for (const auto& tr : tracks.getTracks())
+                for (const auto& clip : tr->getClips()) clipId = std::max(clipId, clip.id);
+            const double fourBars = pending.empty() ? 0.0 : tracks.barToStartBeat(5);
+            for (auto& part : pending)
+            {
+                auto* track = add(part.name, TrackType::Instrument);
+                MidiClip clip;
+                clip.id = ++clipId;
+                clip.name = part.name;
+                clip.color = track->getColor();
+                clip.lengthBeats = std::max(fourBars, tracks.getBarAtBeat(
+                    std::nextafter(part.maxBeat, 0.0)).endBeat);
+                clip.notes = std::move(part.notes);
+                clip.midiEvents = std::move(part.events);
+                if (firstTrack < 0)
+                {
+                    clip.isSelected = true;
+                    firstTrack = track->getId();
+                    firstClip = clip.id;
+                }
+                track->getClips().push_back(std::move(clip));
+            }
+            pending.clear();
+        }
+        else
+        {
+            for (auto& entry : added)
+                tracks.insertTrack(entry.index, std::move(entry.saved));
+            swapTiming();
+        }
+        if (firstTrack > 0) focus(firstTrack, firstClip);
+        tracks.triggerTracksChanged();
+        return true;
+    }
+
+    bool undo() override
+    {
+        for (const auto& entry : added)
+            if (tracks.getTrackById(entry.id) == nullptr) return false;
+        swapTiming();
+        for (auto it = added.rbegin(); it != added.rend(); ++it)
+            it->saved = tracks.extractTrack(it->id, it->index);
+        if (placeholder) tracks.insertTrack(placeholderIndex, std::move(placeholder));
+        if (firstTrack > 0) focus(originalTrack, originalClip);
+        tracks.triggerTracksChanged();
+        return true;
+    }
+
+private:
+    Track* add(const juce::String& name, TrackType type)
+    {
+        auto* track = tracks.addTrack(name, type);
+        added.push_back({ track->getId(), (int)tracks.getTracks().size() - 1, {} });
+        return track;
+    }
+
+    void focus(int id, int64_t clipId)
+    {
+        // extractTrack can already have changed the active ID. Never flush
+        // the removed part's editor buffer over the newly active clip.
+        tracks.setActiveClip(id, clipId);
+        if (auto* clip = tracks.getActiveClip()) model.setAllNotes(clip->notes, true);
+        else model.clearAllNotes(true);
+    }
+
+    void swapTiming()
+    {
+        if (changeTempo)
+        {
+            tracks.getTempoTrack()->getTempoEvents().swap(tempoEvents);
+            const auto old = model.getBpm();
+            model.setBpm(bpm);
+            tracks.setFallbackTempoBpm(bpm);
+            bpm = old;
+            tracks.triggerTempoChanged();
+        }
+        if (changeMeter)
+        {
+            tracks.getTimeSignatureTrack()->getTimeSignatures().swap(meterEvents);
+            const auto oldNum = model.getTimeSigNumerator(), oldDen = model.getTimeSigDenominator();
+            const auto oldDefaultNum = tracks.getDefaultTimeSigNumerator();
+            const auto oldDefaultDen = tracks.getDefaultTimeSigDenominator();
+            model.setTimeSignature(numerator, denominator);
+            tracks.setDefaultTimeSignature(defaultNum, defaultDen);
+            numerator = oldNum;
+            denominator = oldDen;
+            defaultNum = oldDefaultNum;
+            defaultDen = oldDefaultDen;
+            tracks.triggerTimeSignaturesChanged();
+        }
+    }
+
+    struct AddedTrack { int id, index; std::unique_ptr<Track> saved; };
+    MidiModel& model;
+    TrackModel& tracks;
+    std::vector<ParsedMidiTrack> pending;
+    std::vector<TempoEvent> tempoEvents;
+    std::vector<TimeSignatureEvent> meterEvents;
+    const bool changeTempo, changeMeter;
+    const int originalTrack;
+    const int64_t originalClip;
+    std::vector<AddedTrack> added;
+    std::unique_ptr<Track> placeholder;
+    bool removePlaceholder = false;
+    int placeholderIndex = -1, firstTrack = -1;
+    int64_t firstClip = -1;
+    double bpm = 120.0;
+    int numerator = 4, denominator = 4, defaultNum = 4, defaultDen = 4;
+};
+} // namespace
+
+bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, TrackModel* trackModel,
+                             juce::UndoManager* undoManager)
+{
+    if (midiFile.getSize() > (juce::int64)maxProjectFileBytes) return false;
     juce::FileInputStream stream(midiFile);
     if (!stream.openedOk())
         return false;
 
     juce::MidiFile mf;
-    if (!mf.readFrom(stream))
+    // Our channel-aware FIFO owns pairing. JUCE must not insert artificial note-offs.
+    if (!mf.readFrom(stream, false))
         return false;
 
-    short timeFormat = mf.getTimeFormat();
-    if (timeFormat == 0)
-        return false;
-    if (timeFormat < 0 && ((timeFormat & 0xff) == 0 || -(timeFormat >> 8) <= 0))
-        return false;
+    const short timeFormat = mf.getTimeFormat();
+    if (timeFormat == 0) return false;
+    double secondsPerTick = 0.0;
+    if (timeFormat < 0)
+    {
+        const int code = -(timeFormat >> 8);
+        const int subframes = timeFormat & 0xff;
+        if (subframes == 0 || (code != 24 && code != 25 && code != 29 && code != 30))
+            return false;
+        // SMF -29 denotes 30 drop-frame, not 29 frames per second.
+        const double fps = code == 29 ? 30000.0 / 1001.0 : (double)code;
+        secondsPerTick = 1.0 / (fps * subframes);
+    }
+
+    // Validate fixed fields before the JUCE helpers read three tempo bytes
+    // or shift 1 by the denominator exponent.
+    for (int track = 0; track < mf.getNumTracks(); ++track)
+        for (const auto* entry : *mf.getTrack(track))
+        {
+            const auto& msg = entry->message;
+            if (msg.getMetaEventType() == 0x51
+                && (msg.getMetaEventLength() < 3 || msg.getTempoSecondsPerQuarterNote() <= 0.0))
+                return false;
+            if (msg.getMetaEventType() == 0x58
+                && (msg.getMetaEventLength() < 4 || msg.getMetaEventData()[0] == 0
+                    || msg.getMetaEventData()[1] > 10)) return false;
+        }
 
     struct SmpteTempoPoint { double seconds, beat, bpm; };
     std::vector<SmpteTempoPoint> smpteTempos;
     if (timeFormat < 0)
     {
-        mf.convertTimestampTicksToSeconds();
         std::vector<std::pair<double, double>> tempoChanges;
         for (int t = 0; t < mf.getNumTracks(); ++t)
         {
@@ -832,10 +1192,12 @@ bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, Track
             {
                 const auto& message = track->getEventPointer(i)->message;
                 if (message.isTempoMetaEvent() && message.getTempoSecondsPerQuarterNote() > 0.0)
-                    tempoChanges.emplace_back(message.getTimeStamp(), 60.0 / message.getTempoSecondsPerQuarterNote());
+                    tempoChanges.emplace_back(message.getTimeStamp() * secondsPerTick,
+                                              60.0 / message.getTempoSecondsPerQuarterNote());
             }
         }
-        std::stable_sort(tempoChanges.begin(), tempoChanges.end());
+        std::stable_sort(tempoChanges.begin(), tempoChanges.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
         smpteTempos.push_back({ 0.0, 0.0, 120.0 });
         for (const auto& change : tempoChanges)
         {
@@ -847,6 +1209,7 @@ bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, Track
     auto timestampToBeat = [&](double timestamp) {
         if (timeFormat > 0)
             return timestamp / (double)timeFormat;
+        timestamp *= secondsPerTick;
         auto it = std::upper_bound(smpteTempos.begin(), smpteTempos.end(), timestamp,
                                    [](double value, const SmpteTempoPoint& point) { return value < point.seconds; });
         const auto& point = *(it == smpteTempos.begin() ? it : std::prev(it));
@@ -880,7 +1243,7 @@ bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, Track
         }
     }
 
-    std::sort(importedTempos.begin(), importedTempos.end(), [](const TempoEvent& a, const TempoEvent& b) {
+    std::stable_sort(importedTempos.begin(), importedTempos.end(), [](const TempoEvent& a, const TempoEvent& b) {
         return a.startBeat < b.startBeat;
     });
 
@@ -905,24 +1268,21 @@ bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, Track
                 ts.lengthBeats = 16.0;
                 ts.numerator = num;
                 ts.denominator = denom;
+                ts.clocksPerClick = msg.getMetaEventData()[2];
+                ts.thirtySecondsPerQuarter = msg.getMetaEventData()[3];
                 ts.color = juce::Colour(0xff8b5cf6);
                 importedTimeSigs.push_back(ts);
             }
         }
     }
 
-    std::sort(importedTimeSigs.begin(), importedTimeSigs.end(), [](const TimeSignatureEvent& a, const TimeSignatureEvent& b) {
+    std::stable_sort(importedTimeSigs.begin(), importedTimeSigs.end(), [](const TimeSignatureEvent& a, const TimeSignatureEvent& b) {
         return a.startBeat < b.startBeat;
     });
 
     // 3. Match note-ons and note-offs per track
-    struct ParsedTrack
-    {
-        juce::String name;
-        std::vector<NoteEvent> notes;
-        double maxBeat = 0.0;
-    };
-    std::vector<ParsedTrack> parsedTracks;
+    std::vector<ParsedMidiTrack> parsedTracks;
+    std::vector<juce::MidiMessage> conductorEvents;
 
     juce::String baseFileName = midiFile.getFileNameWithoutExtension();
     if (baseFileName.isEmpty())
@@ -949,6 +1309,7 @@ bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, Track
         juce::String trackName;
         std::map<std::pair<int, int>, std::deque<PendingNote>> pendingNotes;
         std::vector<NoteEvent> trackNotes;
+        std::vector<juce::MidiMessage> partEvents;
 
         for (int i = 0; i < track->getNumEvents(); ++i)
         {
@@ -975,10 +1336,13 @@ bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, Track
                 {
                     auto prev = it->second.front();
                     it->second.pop_front();
-                    double len = std::max(0.0625, beat - prev.startBeat);
+                    const double len = beat > prev.startBeat ? beat - prev.startBeat
+                        : 1.0 / (timeFormat > 0 ? timeFormat : 960);
                     NoteEvent n;
+                    if (currentId == std::numeric_limits<int64_t>::max()) return false;
                     n.id = ++currentId;
                     n.pitch = pitch;
+                    n.midiChannel = msg.getChannel();
                     n.startBeat = prev.startBeat;
                     n.lengthBeats = len;
                     n.velocity = prev.velocity;
@@ -987,6 +1351,8 @@ bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, Track
                         pendingNotes.erase(it);
                 }
             }
+            else if (isPreservedMessage(msg.getRawData(), msg.getRawDataSize()))
+                partEvents.push_back(msg.withTimeStamp(beat));
         }
 
         // Close any remaining dangling notes
@@ -994,8 +1360,10 @@ bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, Track
             for (const auto& pending : pair.second)
             {
                 NoteEvent n;
+                if (currentId == std::numeric_limits<int64_t>::max()) return false;
                 n.id = ++currentId;
                 n.pitch = pair.first.second;
+                n.midiChannel = pair.first.first;
                 n.startBeat = pending.startBeat;
                 n.lengthBeats = 1.0;
                 n.velocity = pending.velocity;
@@ -1015,97 +1383,55 @@ bool ProjectFile::importMidi(MidiModel& model, const juce::File& midiFile, Track
                 else
                     trackName = baseFileName + " " + juce::String((int)parsedTracks.size() + 1);
             }
-            parsedTracks.push_back({ trackName, trackNotes, maxB });
+            if (!partEvents.empty()) maxB = std::max(maxB, partEvents.back().getTimeStamp());
+            parsedTracks.push_back({ trackName, std::move(trackNotes), maxB, std::move(partEvents) });
         }
+        else
+            conductorEvents.insert(conductorEvents.end(), partEvents.begin(), partEvents.end());
     }
-
-    if (!parsedTracks.empty() || !importedTempos.empty() || !importedTimeSigs.empty())
+    // A format-1 conductor track can carry a key signature without any notes.
+    if (!parsedTracks.empty() && !conductorEvents.empty())
     {
-        if (!importedTempos.empty())
-        {
-            model.setBpm(importedTempos.front().bpm);
-            if (trackModel != nullptr)
-            {
-                auto* tempoTrk = trackModel->getTempoTrack();
-                if (tempoTrk == nullptr)
-                    tempoTrk = trackModel->addTrack("Tempo Track", TrackType::Tempo);
-                tempoTrk->getTempoEvents() = importedTempos;
-                trackModel->triggerTempoChanged();
-            }
-        }
-        if (!importedTimeSigs.empty())
-        {
-            model.setTimeSignature(importedTimeSigs.front().numerator, importedTimeSigs.front().denominator);
-            if (trackModel != nullptr)
-            {
-                trackModel->setDefaultTimeSignature(importedTimeSigs.front().numerator, importedTimeSigs.front().denominator);
-                auto* tsTrk = trackModel->getTimeSignatureTrack();
-                if (tsTrk == nullptr)
-                    tsTrk = trackModel->addTrack("Time Signature", TrackType::TimeSignature);
-                tsTrk->getTimeSignatures() = importedTimeSigs;
-                trackModel->triggerTimeSignaturesChanged();
-            }
-        }
-        if (trackModel != nullptr)
-        {
-            // If the project only has the initial default empty "Piano" track with 0 notes, clean it up
-            auto* defaultInst = trackModel->getActiveInstrumentTrack();
-            if (!parsedTracks.empty() && defaultInst != nullptr && defaultInst->getClips().size() == 1
-                && defaultInst->getClips().front().notes.empty())
-            {
-                trackModel->removeTrack(defaultInst->getId());
-            }
-
-            int bpb = model.getTimeSigNumerator();
-            if (bpb <= 0) bpb = 4;
-
-            int firstTrackId = -1;
-            int64_t firstClipId = -1;
-
-            for (size_t i = 0; i < parsedTracks.size(); ++i)
-            {
-                const auto& pt = parsedTracks[i];
-                double clipLen = std::ceil(pt.maxBeat / (double)bpb) * (double)bpb;
-                if (clipLen < (double)bpb * 4)
-                    clipLen = (double)bpb * 4;
-
-                auto* newTrk = trackModel->addTrack(pt.name, TrackType::Instrument);
-                if (newTrk != nullptr)
-                {
-                    MidiClip newClip;
-                    newClip.id = juce::Time::currentTimeMillis() + (int64_t)i + 1;
-                    newClip.name = pt.name;
-                    newClip.startBeat = 0.0;
-                    newClip.lengthBeats = clipLen;
-                    newClip.notes = pt.notes;
-                    newClip.color = newTrk->getColor();
-                    newClip.isSelected = (i == 0);
-
-                    newTrk->addClip(newClip);
-
-                    if (firstTrackId == -1)
-                    {
-                        firstTrackId = newTrk->getId();
-                        firstClipId = newClip.id;
-                    }
-                }
-            }
-
-            if (firstTrackId != -1)
-            {
-                trackModel->setActiveClip(firstTrackId, firstClipId, &model);
-            }
-            trackModel->triggerTracksChanged();
-        }
-        else if (!parsedTracks.empty())
-        {
-            model.setAllNotes(parsedTracks.front().notes, true);
-        }
-
-        return true;
+        auto& first = parsedTracks.front();
+        first.events.insert(first.events.begin(), conductorEvents.begin(), conductorEvents.end());
+        std::stable_sort(first.events.begin(), first.events.end(),
+            [](const auto& a, const auto& b) { return a.getTimeStamp() < b.getTimeStamp(); });
+        first.maxBeat = std::max(first.maxBeat, first.events.back().getTimeStamp());
     }
 
-    return false;
+    if (trackModel != nullptr)
+    {
+        if (auto* t = trackModel->getTempoTrack(); t != nullptr && t->isLocked()) importedTempos.clear();
+        if (auto* t = trackModel->getTimeSignatureTrack(); t != nullptr && t->isLocked()) importedTimeSigs.clear();
+        for (const auto& track : trackModel->getTracks())
+            for (const auto& clip : track->getClips())
+                if (clip.id > std::numeric_limits<int64_t>::max() - (int64_t)parsedTracks.size()) return false;
+    }
+    if (parsedTracks.empty() && importedTempos.empty() && importedTimeSigs.empty()) return false;
+    if (trackModel != nullptr)
+    {
+        const bool hasMusic = !parsedTracks.empty();
+        auto edits = std::make_unique<CompoundUndoAction>("Import MIDI File");
+        edits->addAction(new ImportMidiAction(model, *trackModel, std::move(parsedTracks),
+                                              std::move(importedTempos), std::move(importedTimeSigs)));
+        if (hasMusic) appendExampleCleanup(*edits, *trackModel);
+        return UndoActionHelper::performAtomic(undoManager, edits.release(), "Import MIDI File");
+    }
+
+    if (!importedTempos.empty())
+        model.setBpm(importedTempos.front().startBeat == 0.0 ? importedTempos.front().bpm : 120.0);
+    if (!importedTimeSigs.empty())
+    {
+        const auto& first = importedTimeSigs.front();
+        model.setTimeSignature(first.startBeat == 0.0 ? first.numerator : 4,
+                               first.startBeat == 0.0 ? first.denominator : 4);
+    }
+    if (!parsedTracks.empty())
+    {
+        model.standaloneMidiEvents = std::move(parsedTracks.front().events);
+        model.setAllNotes(parsedTracks.front().notes, true);
+    }
+    return true;
 }
 
 bool ProjectFile::importMidiAsClips(MidiModel& model, const juce::File& midiFile,
@@ -1200,11 +1526,8 @@ bool ProjectFile::importMidiAsClips(MidiModel& model, const juce::File& midiFile
         clip.color = destination->getColor();
         clip.hasCustomColor = false;
         clip.isSelected = true;
-        for (auto& note : clip.notes)
-        {
-            note.id = ++nextNoteId;
-            note.startBeat += startBeat;
-        }
+        clip.shiftContents(startBeat);
+        for (auto& note : clip.notes) note.id = ++nextNoteId;
 
         if (undoManager != nullptr)
         {
@@ -1222,6 +1545,14 @@ bool ProjectFile::importMidiAsClips(MidiModel& model, const juce::File& midiFile
             destination->addClip(clip);
     }
 
+    if (succeeded)
+    {
+        auto cleanup = std::make_unique<CompoundUndoAction>("Import MIDI File");
+        appendExampleCleanup(*cleanup, trackModel);
+        if (!cleanup->isEmpty())
+            succeeded = undoManager ? undoManager->perform(cleanup.release(), "Import MIDI File")
+                                    : cleanup->perform();
+    }
     if (undoManager != nullptr)
     {
         if (!succeeded)
@@ -1289,171 +1620,25 @@ bool ProjectFile::importAudioAsClip(TrackModel& trackModel, const juce::File& au
     return false;
 }
 
-bool ProjectFile::exportMidi(const MidiModel& model, const juce::File& targetFile, const TrackModel* trackModel, double rangeStartBeat, double rangeEndBeat)
+namespace
 {
-    juce::MidiFile mf;
-    const short ticksPerQuarter = 960;
-    mf.setTicksPerQuarterNote(ticksPerQuarter);
-
-    bool hasRange = (rangeEndBeat > rangeStartBeat && rangeStartBeat >= 0.0);
-    double offsetBeat = hasRange ? rangeStartBeat : 0.0;
-
-    // Track 0: Tempo & Time Signature meta track
-    juce::MidiMessageSequence metaSeq;
-    auto addTempo = [&](double beat, double bpm) {
-        if (beat < offsetBeat || (hasRange && beat >= rangeEndBeat))
-            return;
-        int micros = (int)std::round(60000000.0 / std::clamp(bpm, 20.0, 400.0));
-        metaSeq.addEvent(juce::MidiMessage::tempoMetaEvent(micros),
-                         (beat - offsetBeat) * ticksPerQuarter);
-    };
-    auto addTimeSignature = [&](double beat, int numerator, int denominator) {
-        if (beat < offsetBeat || (hasRange && beat >= rangeEndBeat))
-            return;
-        metaSeq.addEvent(juce::MidiMessage::timeSignatureMetaEvent(numerator, denominator),
-                         (beat - offsetBeat) * ticksPerQuarter);
-    };
-
-    double initialBpm = model.getBpm();
-    if (trackModel != nullptr)
-        initialBpm = trackModel->getTempoAtBeat(offsetBeat, initialBpm);
-    addTempo(offsetBeat, initialBpm);
-
-    int initialNum = model.getTimeSigNumerator();
-    int initialDenom = model.getTimeSigDenominator();
-    if (trackModel != nullptr)
+bool writeMidiFileAtomically(juce::MidiFile& mf, const juce::File& targetFile)
+{
+    // JUCE writes signed int ticks. SMF deltas may use at most four VLQ
+    // bytes. Reject unrepresentable positions before touching the target.
+    for (int track = 0; track < mf.getNumTracks(); ++track)
     {
-        if (const auto* tempoTrack = trackModel->getTempoTrack())
+        double previous = 0.0;
+        for (const auto* event : *mf.getTrack(track))
         {
-            auto tempos = tempoTrack->getTempoEvents();
-            std::sort(tempos.begin(), tempos.end(), [](const TempoEvent& a, const TempoEvent& b) {
-                return a.startBeat < b.startBeat;
-            });
-            for (size_t i = 0; i < tempos.size(); ++i)
-            {
-                if (tempos[i].startBeat > offsetBeat)
-                    addTempo(tempos[i].startBeat, tempos[i].bpm);
-                if (i + 1 < tempos.size() && tempos[i].type == TempoTransitionType::Ramp)
-                {
-                    const auto& next = tempos[i + 1];
-                    int steps = std::clamp((int)std::ceil(std::abs(next.bpm - tempos[i].bpm)), 1, 400);
-                    for (int step = 1; step < steps; ++step)
-                    {
-                        double fraction = (double)step / (double)steps;
-                        addTempo(tempos[i].startBeat + fraction * (next.startBeat - tempos[i].startBeat),
-                                 tempos[i].bpm + fraction * (next.bpm - tempos[i].bpm));
-                    }
-                }
-            }
-        }
-        if (const auto* signatureTrack = trackModel->getTimeSignatureTrack())
-        {
-            auto signatures = signatureTrack->getTimeSignatures();
-            std::sort(signatures.begin(), signatures.end(), [](const TimeSignatureEvent& a, const TimeSignatureEvent& b) {
-                return a.startBeat < b.startBeat;
-            });
-            for (const auto& signature : signatures)
-                if (signature.startBeat <= offsetBeat)
-                {
-                    initialNum = signature.numerator;
-                    initialDenom = signature.denominator;
-                }
-                else
-                    addTimeSignature(signature.startBeat, signature.numerator, signature.denominator);
-        }
-    }
-    addTimeSignature(offsetBeat, initialNum, initialDenom);
-    metaSeq.updateMatchedPairs();
-    mf.addTrack(metaSeq);
-
-    // Multi-track or single-track notes
-    if (trackModel != nullptr)
-    {
-        int midiChannel = 1;
-        for (const auto& trk : trackModel->getTracks())
-        {
-            if (trk->getType() != TrackType::Instrument || trk->isMuted())
-                continue;
-
-            juce::MidiMessageSequence trkSeq;
-            trkSeq.addEvent(juce::MidiMessage::textMetaEvent(3, trk->getName()), 0.0);
-
-            bool hasNotes = false;
-            for (const auto& clip : trk->getClips())
-            {
-                if (clip.isMuted)
-                    continue;
-
-                for (const auto& note : clip.notes)
-                {
-                    if (note.isMuted)
-                        continue;
-
-                    double nStart = note.startBeat;
-                    double nEnd = nStart + note.lengthBeats;
-
-                    if (hasRange)
-                    {
-                        if (nEnd <= rangeStartBeat || nStart >= rangeEndBeat)
-                            continue;
-                        nStart = std::max(nStart, rangeStartBeat);
-                        nEnd = std::min(nEnd, rangeEndBeat);
-                    }
-
-                    double startTick = (nStart - offsetBeat) * ticksPerQuarter;
-                    double endTick = std::max(startTick + 1.0, (nEnd - offsetBeat) * ticksPerQuarter);
-
-                    auto onMsg = juce::MidiMessage::noteOn(midiChannel, note.pitch, (juce::uint8)std::clamp((int)(note.velocity * 127.0f), 1, 127));
-                    auto offMsg = juce::MidiMessage::noteOff(midiChannel, note.pitch);
-
-                    trkSeq.addEvent(onMsg, startTick);
-                    trkSeq.addEvent(offMsg, endTick);
-                    hasNotes = true;
-                }
-            }
-
-            if (hasNotes)
-            {
-                trkSeq.updateMatchedPairs();
-                mf.addTrack(trkSeq);
-                if (++midiChannel > 16) midiChannel = 1;
-            }
+            const double tick = std::round(event->message.getTimeStamp());
+            if (!std::isfinite(tick) || tick < previous || tick > std::numeric_limits<int>::max()
+                || tick - previous > 0x0fffffff) return false;
+            previous = tick;
         }
     }
 
-    if (trackModel == nullptr)
-    {
-        juce::MidiMessageSequence noteSeq;
-        for (const auto& note : model.getNotes())
-        {
-            if (note.isMuted)
-                continue;
-
-            double nStart = note.startBeat;
-            double nEnd = nStart + note.lengthBeats;
-
-            if (hasRange)
-            {
-                if (nEnd <= rangeStartBeat || nStart >= rangeEndBeat)
-                    continue;
-                nStart = std::max(nStart, rangeStartBeat);
-                nEnd = std::min(nEnd, rangeEndBeat);
-            }
-
-            double startTick = (nStart - offsetBeat) * ticksPerQuarter;
-            double endTick = std::max(startTick + 1.0, (nEnd - offsetBeat) * ticksPerQuarter);
-
-            auto onMsg = juce::MidiMessage::noteOn(1, note.pitch, (juce::uint8)std::clamp((int)(note.velocity * 127.0f), 1, 127));
-            auto offMsg = juce::MidiMessage::noteOff(1, note.pitch);
-
-            noteSeq.addEvent(onMsg, startTick);
-            noteSeq.addEvent(offMsg, endTick);
-        }
-
-        noteSeq.updateMatchedPairs();
-        mf.addTrack(noteSeq);
-    }
-
+    targetFile.getParentDirectory().createDirectory();
     juce::TemporaryFile tempFile(targetFile);
     {
         juce::FileOutputStream stream(tempFile.getFile());
@@ -1465,8 +1650,355 @@ bool ProjectFile::exportMidi(const MidiModel& model, const juce::File& targetFil
         if (stream.getStatus().failed())
             return false;
     }
-
     return tempFile.overwriteTargetFileWithTemporary();
+}
+constexpr short ticksPerQuarter = 960;
+
+struct ExportSpan
+{
+    double start = 0.0;
+    double end = std::numeric_limits<double>::infinity();
+
+    bool addNote(juce::MidiMessageSequence& seq, const NoteEvent& note, int fallbackChannel) const
+    {
+        const double from = std::max(start, note.startBeat);
+        const double to = std::min(end, note.startBeat + note.lengthBeats);
+        if (note.isMuted || to <= from) return false;
+        const auto channel = note.midiChannel > 0 ? note.midiChannel : fallbackChannel;
+        const auto vel = (juce::uint8)std::clamp(juce::roundToInt(note.velocity * 127.0f), 1, 127);
+        const double on = std::round((from - start) * ticksPerQuarter);
+        const double off = std::max(on + 1.0, std::round((to - start) * ticksPerQuarter));
+        seq.addEvent(juce::MidiMessage::noteOn(channel, note.pitch, vel), on);
+        seq.addEvent(juce::MidiMessage::noteOff(channel, note.pitch), off);
+        return true;
+    }
+
+    using Events = std::vector<const juce::MidiMessage*>;
+
+    // Conductor events are stored with a part for project round trips.
+    // Muting that carrier must not change the key of the other parts.
+    static Events keySignatures(const TrackModel& tracks)
+    {
+        Events keys;
+        for (const auto& track : tracks.getTracks())
+            if (track->getType() == TrackType::Instrument)
+                for (const auto& clip : track->getClips())
+                    for (const auto& event : clip.midiEvents)
+                        if (event.isKeySignatureMetaEvent()) keys.push_back(&event);
+        return keys;
+    }
+
+    // Chase the state in effect just before a crop. Retain chronological
+    // order across clip boundaries, e.g. bank select before program change.
+    // Parameter entry, increments and channel-mode commands are not state.
+    void addEvents(juce::MidiMessageSequence& seq, juce::MidiMessageSequence& meta, Events events,
+                   const std::bitset<17>* channels = nullptr,
+                   const std::bitset<128>* selectedKeys = nullptr) const
+    {
+        if (events.empty()) return;
+        auto earlier = [](auto* a, auto* b) { return a->getTimeStamp() < b->getTimeStamp(); };
+        if (!std::is_sorted(events.begin(), events.end(), earlier))
+            std::stable_sort(events.begin(), events.end(), earlier);
+
+        using Message = juce::MidiMessage;
+        std::map<std::pair<int, int>, size_t> state;
+        std::bitset<17> pedalDown;
+        auto append = [&](const Message& message, double tick) {
+            auto& target = message.isMetaEvent() ? meta : seq;
+            target.addEvent(message.withTimeStamp(tick));
+            if (message.isController())
+            {
+                if (message.getControllerNumber() == 64)
+                    pedalDown.set((size_t)message.getChannel(), message.getControllerValue() >= 64);
+                else if (message.getControllerNumber() == 121)
+                    pedalDown.reset((size_t)message.getChannel());
+            }
+        };
+        auto accepts = [&](const Message& event) {
+            if (event.isMetaEvent()) return true;
+            if (channels && !channels->test((size_t)event.getChannel())) return false;
+            return !selectedKeys || !event.isAftertouch()
+                || selectedKeys[event.getChannel()].test((size_t)event.getNoteNumber());
+        };
+
+        size_t first = 0;
+        for (; first < events.size() && events[first]->getTimeStamp() < start; ++first)
+        {
+            const auto& event = *events[first];
+            if (!accepts(event)) continue;
+            const int channel = event.getChannel();
+            if (event.isKeySignatureMetaEvent()) state[{ 0, 0 }] = first;
+            else if (event.isProgramChange()) state[{ channel, 128 }] = first;
+            else if (event.isPitchWheel()) state[{ channel, 129 }] = first;
+            else if (event.isChannelPressure()) state[{ channel, 130 }] = first;
+            else if (event.isController())
+            {
+                const int cc = event.getControllerNumber();
+                if (cc == 121)
+                {
+                    // Never replay Reset All Controllers itself, or stale
+                    // expression/pedal/bend values predating a reset.
+                    std::erase_if(state, [channel](const auto& item) {
+                        auto [ch, key] = item.first;
+                        return ch == channel && key != 0 && key != 32 && key != 128
+                            && key != 7 && key != 10 && key != 39 && key != 42;
+                    });
+                }
+                else if (cc < 96 && cc != 6 && cc != 38 && cc != 84 && cc != 88)
+                    state[{ channel, cc }] = first;
+            }
+        }
+        std::vector<size_t> ordered;
+        for (const auto& [key, index] : state) ordered.push_back(index);
+        std::sort(ordered.begin(), ordered.end());
+        for (auto index : ordered) append(*events[index], 0.0);
+        for (size_t i = first; i < events.size() && events[i]->getTimeStamp() < end; ++i)
+        {
+            const auto& event = *events[i];
+            if (accepts(event)) append(event, std::round((event.getTimeStamp() - start) * ticksPerQuarter));
+        }
+        if (std::isfinite(end))
+            for (int channel = 1; channel <= 16; ++channel)
+                if (pedalDown.test((size_t)channel))
+                    append(Message::controllerEvent(channel, 64, 0),
+                           std::max(1.0, std::round((end - start) * ticksPerQuarter)));
+    }
+};
+
+// SMF has step tempos only. Keep the explicit (or cropped) initial tempo
+// for one tick, then match the elapsed time of the linear-in-beats ramp at
+// each step boundary. Carry the microsecond rounding error into the next step.
+void addRampSteps(juce::MidiMessageSequence& meta, const TempoEvent& first,
+                  const TempoEvent& last, const ExportSpan& span)
+{
+    const double from = std::max(first.startBeat, span.start);
+    const double to = std::min(last.startBeat, span.end);
+    if (to <= from || first.bpm == last.bpm) return;
+    const double startTick = std::round((from - span.start) * ticksPerQuarter);
+    const double ticks = std::round((to - span.start) * ticksPerQuarter) - startTick;
+    if (ticks <= 1.0) return;
+
+    const double slope = (last.bpm - first.bpm) / (last.startBeat - first.startBeat);
+    const double startBpm = first.bpm + slope * (from - first.startBeat);
+    const double endBpm = first.bpm + slope * (to - first.startBeat);
+    const double beats = ticks / ticksPerQuarter;
+    const double change = std::abs(endBpm - startBpm);
+    const TempoSegment ramp { startBpm, (endBpm - startBpm) / beats };
+
+    // For t'(b) = 60 / bpm(b), linear interpolation error is at most
+    // max |t''| * stepBeats^2 / 8. Aim for 0.25 ms even on long shallow
+    // ramps, bounded by available ticks and a per-ramp event budget.
+    const double precision = std::sqrt(7.5 * change * beats / 0.00025) / std::min(startBpm, endBpm);
+    const int steps = (int)std::clamp(std::ceil(std::max(change, precision)),
+                                      1.0, std::min(4096.0, ticks - 1.0));
+    double elapsed = std::round(60000000.0 / startBpm);
+    double position = 1.0;
+    for (int step = 1; step <= steps; ++step)
+    {
+        const double next = 1.0 + std::round((ticks - 1.0) * step / steps);
+        const double target = ramp.secondsForBeats(next / ticksPerQuarter) * 1.0e6 * ticksPerQuarter;
+        const double micros = std::clamp(std::round((target - elapsed) / (next - position)),
+                                          150000.0, 3000000.0);
+        meta.addEvent(juce::MidiMessage::tempoMetaEvent((int)micros), startTick + position);
+        elapsed += (next - position) * micros;
+        position = next;
+    }
+}
+
+bool addTimeline(juce::MidiMessageSequence& metaSeq, const MidiModel& model,
+                 const TrackModel* trackModel, const ExportSpan& span)
+{
+    const double offsetBeat = span.start;
+    auto addTempo = [&](double beat, double bpm) {
+        if (beat < offsetBeat || beat >= span.end)
+            return;
+        int micros = (int)std::round(60000000.0 / std::clamp(bpm, 20.0, 400.0));
+        metaSeq.addEvent(juce::MidiMessage::tempoMetaEvent(micros),
+                         std::round((beat - offsetBeat) * ticksPerQuarter));
+    };
+    bool valid = true;
+    auto addTimeSignature = [&](double beat, const TimeSignatureEvent& meter) {
+        if (beat < offsetBeat || beat >= span.end) return;
+        const int d = meter.denominator;
+        if (meter.numerator < 1 || meter.numerator > 255 || d < 1 || d > 1024 || (d & (d - 1)) != 0)
+        {
+            valid = false; // SMF cannot represent a fractional power of two.
+            return;
+        }
+        int exponent = 0;
+        while ((1 << exponent) < d) ++exponent;
+        const juce::uint8 bytes[] { 0xff, 0x58, 4, (juce::uint8)meter.numerator, (juce::uint8)exponent,
+            (juce::uint8)meter.clocksPerClick, (juce::uint8)meter.thirtySecondsPerQuarter };
+        metaSeq.addEvent(juce::MidiMessage(bytes, 7, std::round((beat - offsetBeat) * ticksPerQuarter)));
+    };
+
+    double initialBpm = model.getBpm();
+    if (trackModel != nullptr)
+        initialBpm = trackModel->getTempoAtBeat(offsetBeat, initialBpm);
+    addTempo(offsetBeat, initialBpm);
+
+    TimeSignatureEvent initialMeter;
+    initialMeter.numerator = trackModel ? trackModel->getDefaultTimeSigNumerator() : model.getTimeSigNumerator();
+    initialMeter.denominator = trackModel ? trackModel->getDefaultTimeSigDenominator() : model.getTimeSigDenominator();
+    if (trackModel != nullptr)
+    {
+        if (const auto* tempoTrack = trackModel->getTempoTrack())
+        {
+            auto tempos = tempoTrack->getTempoEvents();
+            std::stable_sort(tempos.begin(), tempos.end(), [](const TempoEvent& a, const TempoEvent& b) {
+                return a.startBeat < b.startBeat;
+            });
+            for (size_t i = 0; i < tempos.size(); ++i)
+            {
+                if (tempos[i].startBeat > offsetBeat)
+                    addTempo(tempos[i].startBeat, tempos[i].bpm);
+                if (i + 1 < tempos.size() && tempos[i].type == TempoTransitionType::Ramp)
+                    addRampSteps(metaSeq, tempos[i], tempos[i + 1], span);
+            }
+        }
+        if (const auto* signatureTrack = trackModel->getTimeSignatureTrack())
+        {
+            auto signatures = signatureTrack->getTimeSignatures();
+            std::stable_sort(signatures.begin(), signatures.end(), [](const TimeSignatureEvent& a, const TimeSignatureEvent& b) {
+                return a.startBeat < b.startBeat;
+            });
+            for (const auto& signature : signatures)
+                if (signature.startBeat <= offsetBeat)
+                    initialMeter = signature;
+                else
+                    addTimeSignature(signature.startBeat, signature);
+        }
+    }
+    addTimeSignature(offsetBeat, initialMeter);
+    return valid;
+}
+} // namespace
+
+bool ProjectFile::exportMidi(const MidiModel& model, const juce::File& targetFile,
+                             const TrackModel* tracks, double rangeStartBeat, double rangeEndBeat)
+{
+    ExportSpan span;
+    if (rangeStartBeat != -1.0 || rangeEndBeat != -1.0)
+    {
+        if (!std::isfinite(rangeStartBeat) || !std::isfinite(rangeEndBeat)
+            || rangeStartBeat < 0 || rangeEndBeat <= rangeStartBeat) return false;
+        span = { rangeStartBeat, rangeEndBeat };
+    }
+
+    juce::MidiFile mf;
+    mf.setTicksPerQuarterNote(ticksPerQuarter);
+    juce::MidiMessageSequence meta;
+    if (!addTimeline(meta, model, tracks, span)) return false;
+    if (tracks != nullptr)
+    {
+        std::vector<juce::MidiMessageSequence> parts;
+        int fallbackChannel = 1;
+        for (const auto& track : tracks->getTracks())
+        {
+            if (track->getType() != TrackType::Instrument || track->isMuted()) continue;
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::textMetaEvent(3, track->getName()));
+            ExportSpan::Events events;
+            for (const auto& clip : track->getClips())
+                if (!clip.isMuted)
+                    for (const auto& event : clip.midiEvents)
+                        if (!event.isMetaEvent()) events.push_back(&event);
+            span.addEvents(seq, meta, std::move(events));
+            bool hasNotes = false;
+            for (const auto& clip : track->getClips())
+                if (!clip.isMuted)
+                    for (const auto& note : clip.notes) hasNotes |= span.addNote(seq, note, fallbackChannel);
+            if (hasNotes)
+            {
+                parts.push_back(std::move(seq));
+                fallbackChannel = fallbackChannel % 16 + 1;
+            }
+        }
+        span.addEvents(meta, meta, ExportSpan::keySignatures(*tracks));
+        mf.addTrack(meta);
+        for (const auto& part : parts) mf.addTrack(part);
+    }
+    else
+    {
+        juce::MidiMessageSequence seq;
+        ExportSpan::Events events;
+        for (const auto& event : model.standaloneMidiEvents) events.push_back(&event);
+        span.addEvents(seq, meta, std::move(events));
+        for (const auto& note : model.getNotes()) span.addNote(seq, note, 1);
+        mf.addTrack(meta);
+        mf.addTrack(seq);
+    }
+    return writeMidiFileAtomically(mf, targetFile);
+}
+
+bool ProjectFile::hasExportableNotes(const MidiModel& model, const TrackModel* tracks)
+{
+    const auto* clip = tracks != nullptr ? tracks->getActiveClip() : nullptr;
+    const bool selected = model.hasSelection();
+    if (tracks != nullptr)
+    {
+        const auto* track = tracks->getTrackById(tracks->getActiveTrackId());
+        if (!track || track->isMuted() || !clip || clip->isMuted) return false;
+    }
+    const auto& notes = selected || clip == nullptr ? model.getNotes() : clip->notes;
+    return std::any_of(notes.begin(), notes.end(), [selected](const auto& note) {
+        return !note.isMuted && (!selected || note.isSelected);
+    });
+}
+
+bool ProjectFile::exportSelectionOrActiveClipMidi(const MidiModel& model,
+                                                const TrackModel* trackModel,
+                                                const juce::File& targetFile)
+{
+    if (!hasExportableNotes(model, trackModel)) return false;
+    const bool selected = model.hasSelection();
+    const auto* clip = trackModel != nullptr ? trackModel->getActiveClip() : nullptr;
+    const auto& source = selected || clip == nullptr ? model.getNotes() : clip->notes;
+    ExportSpan span { std::numeric_limits<double>::infinity(), 0.0 };
+    std::bitset<17> channels;
+    std::bitset<128> selectedKeys[17];
+    for (const auto& n : source)
+        if (!n.isMuted && (!selected || n.isSelected))
+        {
+            span.start = std::min(span.start, n.startBeat);
+            span.end = std::max(span.end, n.startBeat + n.lengthBeats);
+            const auto channel = (size_t)std::clamp(n.midiChannel, 1, 16);
+            channels.set(channel);
+            selectedKeys[channel].set((size_t)std::clamp(n.pitch, 0, 127));
+        }
+    if (!selected && clip != nullptr)
+        span.end = std::max(span.end, clip->startBeat + clip->lengthBeats);
+    span.start = std::max(0.0, span.start);
+    if (!std::isfinite(span.start) || span.end <= span.start) return false;
+
+    juce::MidiFile mf;
+    mf.setTicksPerQuarterNote(ticksPerQuarter);
+    juce::MidiMessageSequence seq;
+    if (!addTimeline(seq, model, trackModel, span)) return false;
+    const auto label = clip && clip->name.isNotEmpty() ? clip->name : juce::String("Harmonizer");
+    seq.addEvent(juce::MidiMessage::textMetaEvent(3, label));
+    ExportSpan::Events events;
+    if (trackModel != nullptr)
+    {
+        events = ExportSpan::keySignatures(*trackModel);
+        // Chase only earlier channel state from audible sibling clips.
+        if (const auto* track = trackModel->getTrackById(trackModel->getActiveTrackId()))
+            for (const auto& part : track->getClips())
+            {
+                if (part.isMuted) continue;
+                for (const auto& event : part.midiEvents)
+                    if (!event.isMetaEvent() && (&part == clip
+                        || (event.getTimeStamp() < span.start && channels.test((size_t)event.getChannel()))))
+                        events.push_back(&event);
+            }
+    }
+    else
+        for (const auto& event : model.standaloneMidiEvents) events.push_back(&event);
+    span.addEvents(seq, seq, std::move(events), selected ? &channels : nullptr, selected ? selectedKeys : nullptr);
+    for (const auto& note : source)
+        if (!selected || note.isSelected) span.addNote(seq, note, 1);
+    mf.addTrack(seq);
+    return writeMidiFileAtomically(mf, targetFile);
 }
 
 } // namespace Harmonizer

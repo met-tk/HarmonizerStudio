@@ -76,6 +76,7 @@ GlobalTrackOverviewLane::HitTestResult GlobalTrackOverviewLane::hitTestEvent(juc
     int rowIdx = std::clamp((int)(pos.y / rowH), 0, (int)activeLanes.size() - 1);
     float rowY = (float)rowIdx * rowH;
     auto& lane = activeLanes[(size_t)rowIdx];
+    res.trackId = lane.track->getId();
 
     if (lane.type == TrackType::Chord && lane.track)
     {
@@ -474,6 +475,32 @@ void GlobalTrackOverviewLane::paint(juce::Graphics& g)
     g.drawHorizontalLine(h - 1, 0.0f, (float)w);
 }
 
+void GlobalTrackOverviewLane::projectWillReplace()
+{
+    // A new project can reuse all track and event IDs, including the defaults.
+    isDragging = isAltDuplicating = isCreatingItemWithAlt = false;
+    clearSelection();
+}
+
+const Track* GlobalTrackOverviewLane::trackFor(SelectedEventType type) const
+{
+    switch (type)
+    {
+        case SelectedEventType::Chord: return trackModel.getChordTrack();
+        case SelectedEventType::Mode: return trackModel.getModeTrack();
+        case SelectedEventType::Marker: return trackModel.getMarkerTrack();
+        case SelectedEventType::TimeSignature: return trackModel.getTimeSignatureTrack();
+        case SelectedEventType::None: break;
+    }
+    return nullptr;
+}
+
+bool GlobalTrackOverviewLane::editable(SelectedEventType type) const
+{
+    const auto* track = trackFor(type);
+    return track != nullptr && !track->isLocked();
+}
+
 void GlobalTrackOverviewLane::mouseDown(const juce::MouseEvent& e)
 {
     grabKeyboardFocus();
@@ -506,7 +533,7 @@ void GlobalTrackOverviewLane::mouseDown(const juce::MouseEvent& e)
         selectedType = hit.type;
         selectedId = hit.intId;
         selectedMarkerStrId = hit.strId;
-        isDragging = true;
+        isDragging = editable(selectedType);
         isAltDuplicating = e.mods.isAltDown();
         dragClickBeat = xToBeat((float)e.x);
         initialStartBeat = hit.startBeat;
@@ -539,21 +566,13 @@ void GlobalTrackOverviewLane::mouseDown(const juce::MouseEvent& e)
                 float rowH = (float)getHeight() / (float)activeLanes.size();
                 int rowIdx = std::clamp((int)(e.y / rowH), 0, (int)activeLanes.size() - 1);
                 auto& lane = activeLanes[(size_t)rowIdx];
+                if (!lane.track || lane.track->isLocked()) return;
 
                 double clickBeat = std::max(0.0, xToBeat((float)e.x));
-                double snapInt = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
-                double snapBeat = clickBeat;
-                if (snapInt > 0.0)
-                    snapBeat = std::round(snapBeat / snapInt) * snapInt;
-                else
-                {
-                    int bpb = midiModel.getTimeSigNumerator();
-                    if (bpb <= 0) bpb = 4;
-                    snapBeat = std::floor(snapBeat / (double)bpb) * (double)bpb;
-                }
-
-                int bpb = midiModel.getTimeSigNumerator();
-                if (bpb <= 0) bpb = 4;
+                const double snapBeat = midiModel.isSnapEnabled()
+                    ? midiModel.quantizeBeat(clickBeat, &trackModel) : trackModel.getBarAtBeat(clickBeat).startBeat;
+                const auto localBar = trackModel.getBarAtBeat(snapBeat);
+                const double bpb = localBar.lengthBeats;
 
                 if (lane.type == TrackType::Chord && lane.track)
                 {
@@ -672,8 +691,8 @@ void GlobalTrackOverviewLane::mouseDown(const juce::MouseEvent& e)
                     ts.id = juce::Time::currentTimeMillis();
                     ts.startBeat = snapBeat;
                     ts.lengthBeats = (double)bpb;
-                    ts.numerator = midiModel.getTimeSigNumerator();
-                    ts.denominator = midiModel.getTimeSigDenominator();
+                    ts.numerator = localBar.numerator;
+                    ts.denominator = localBar.denominator;
                     ts.color = juce::Colour(0xff6366f1);
 
                     auto newSigs = oldSigs;
@@ -702,14 +721,17 @@ void GlobalTrackOverviewLane::mouseDown(const juce::MouseEvent& e)
 
 void GlobalTrackOverviewLane::mouseDrag(const juce::MouseEvent& e)
 {
+    if (!editable(selectedType)) return;
     if (isCreatingItemWithAlt)
     {
         double curBeat = xToBeat((float)e.x);
-        double snapInterval = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
+        double snapInterval = midiModel.isSnapEnabled() ? midiModel.getSnapBeatIntervalAt(creatingStartBeat, trackModel) : 0.0;
         double minLen = (midiModel.isSnapEnabled() && snapInterval > 0.0) ? snapInterval : 1.0;
         double len = std::max(minLen, curBeat - creatingStartBeat);
         if (midiModel.isSnapEnabled() && snapInterval > 0.0)
-            len = std::max(minLen, std::ceil(len / snapInterval) * snapInterval);
+            len = midiModel.getSnapDivision() == SnapDivision::Bar
+                ? std::max(minLen, trackModel.getBarAtBeat(std::max(0.0, curBeat - 0.0002)).endBeat - creatingStartBeat)
+                : std::max(minLen, std::ceil(len / snapInterval) * snapInterval);
 
         if (creatingTrackType == TrackType::Chord)
         {
@@ -759,7 +781,7 @@ void GlobalTrackOverviewLane::mouseDrag(const juce::MouseEvent& e)
 
         double snapInt = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0;
         if (snapInt > 0.0)
-            targetBeat = std::round(targetBeat / snapInt) * snapInt;
+            targetBeat = midiModel.quantizeBeat(targetBeat, &trackModel);
 
         // Anti-collision neighbor clamping during drag
         if (selectedType == SelectedEventType::Chord)
@@ -841,7 +863,7 @@ void GlobalTrackOverviewLane::mouseUp(const juce::MouseEvent&)
 
     if (isDragging && selectedType != SelectedEventType::None)
     {
-        if (std::abs(currentPreviewBeat - initialStartBeat) > 0.001 || isAltDuplicating)
+        if (editable(selectedType) && (std::abs(currentPreviewBeat - initialStartBeat) > 0.001 || isAltDuplicating))
         {
             if (selectedType == SelectedEventType::Chord)
             {
@@ -1156,11 +1178,12 @@ void GlobalTrackOverviewLane::cutSelectedEvent()
 
 void GlobalTrackOverviewLane::pasteEvent()
 {
+    if (!editable(overviewClipboard.type)) return;
     if (overviewClipboard.type == SelectedEventType::None) return;
 
     double pasteBeat = audioEngine ? audioEngine->getPlayheadBeat() : ((selectedType != SelectedEventType::None) ? (initialStartBeat + initialLengthBeats) : scrollOffsetBeats);
     if (midiModel.isSnapEnabled() && midiModel.getSnapBeatInterval() > 0.0)
-        pasteBeat = std::round(pasteBeat / midiModel.getSnapBeatInterval()) * midiModel.getSnapBeatInterval();
+        pasteBeat = midiModel.quantizeBeat(pasteBeat, &trackModel);
 
     if (overviewClipboard.type == SelectedEventType::Chord)
     {
@@ -1254,8 +1277,9 @@ void GlobalTrackOverviewLane::pasteEvent()
     }
 }
 
-void GlobalTrackOverviewLane::duplicateSelectedEvent()
+void GlobalTrackOverviewLane::duplicateSelectedEvent(bool selectCopy)
 {
+    if (!editable(selectedType)) return;
     if (selectedType == SelectedEventType::None) return;
 
     if (selectedType == SelectedEventType::Chord)
@@ -1279,7 +1303,7 @@ void GlobalTrackOverviewLane::duplicateSelectedEvent()
 
                     UndoActionHelper::performAtomic(&undoManager, new ModifyChordsUndoAction(trackModel, ct->getId(), before, after, "Duplicate Chord"), "Duplicate Chord");
 
-                    selectedId = dup.id;
+                    if (selectCopy) selectedId = dup.id;
                     repaint();
                     break;
                 }
@@ -1307,7 +1331,7 @@ void GlobalTrackOverviewLane::duplicateSelectedEvent()
 
                     UndoActionHelper::performAtomic(&undoManager, new ModifyModesUndoAction(trackModel, mt->getId(), before, after, "Duplicate Mode"), "Duplicate Mode");
 
-                    selectedId = dup.id;
+                    if (selectCopy) selectedId = dup.id;
                     repaint();
                     break;
                 }
@@ -1331,7 +1355,7 @@ void GlobalTrackOverviewLane::duplicateSelectedEvent()
 
                     UndoActionHelper::performAtomic(&undoManager, new ModifyMarkersUndoAction(trackModel, mkt->getId(), before, after, "Duplicate Marker"), "Duplicate Marker");
 
-                    selectedMarkerStrId = dup.id;
+                    if (selectCopy) selectedMarkerStrId = dup.id;
                     repaint();
                     break;
                 }
@@ -1360,7 +1384,7 @@ void GlobalTrackOverviewLane::duplicateSelectedEvent()
                     UndoActionHelper::performAtomic(&undoManager, new ModifyTimeSignaturesUndoAction(trackModel, tst->getId(), before, after, "Duplicate Time Signature"), "Duplicate Time Signature");
                     trackModel.triggerTimeSignaturesChanged();
 
-                    selectedId = dup.id;
+                    if (selectCopy) selectedId = dup.id;
                     repaint();
                     break;
                 }
@@ -1382,6 +1406,7 @@ void GlobalTrackOverviewLane::clearSelection()
 
 void GlobalTrackOverviewLane::deleteSelectedEvent()
 {
+    if (!editable(selectedType)) return;
     if (selectedType == SelectedEventType::Chord)
     {
         if (auto* ct = trackModel.getChordTrack())
@@ -1459,136 +1484,51 @@ void GlobalTrackOverviewLane::deleteSelectedEvent()
 
 void GlobalTrackOverviewLane::showContextMenu(const HitTestResult& hit, juce::Point<int> screenPos)
 {
+    const bool canEdit = editable(hit.type);
     juce::PopupMenu menu;
-    menu.addItem(1, juce::String::fromUTF8(u8"编辑属性 (Edit)..."));
-    menu.addItem(2, juce::String::fromUTF8(u8"复制副本 (Duplicate)"));
+    menu.addItem(1, juce::String::fromUTF8(u8"编辑属性 (Edit)..."), canEdit);
+    menu.addItem(2, juce::String::fromUTF8(u8"复制副本 (Duplicate)"), canEdit);
     menu.addItem(3, juce::String::fromUTF8(u8"设为播放循环区间 (Set Loop)"));
     menu.addSeparator();
-    menu.addItem(4, juce::String::fromUTF8(u8"删除 (Delete)"));
+    menu.addItem(4, juce::String::fromUTF8(u8"删除 (Delete)"), canEdit);
 
     juce::Component::SafePointer<GlobalTrackOverviewLane> safeThis(this);
-    menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1)), [this, safeThis, hit](int result) {
-        if (safeThis.getComponent() == nullptr) return;
-        if (result == 1)
-        {
-            openEditorForEvent(hit);
-        }
-        else if (result == 2)
-        {
-            if (hit.type == SelectedEventType::Chord)
-            {
-                if (auto* ct = trackModel.getChordTrack())
-                {
-                    for (const auto& c : ct->getChords())
-                    {
-                        if (c.id == hit.intId)
-                        {
-                            double newStart = c.startBeat + c.lengthBeats;
-                            if (!trackModel.canPlaceEvent(ct->getId(), newStart, c.lengthBeats))
-                                break;
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea({ screenPos.x, screenPos.y, 1, 1 }),
+        [safeThis, hit, generation = trackModel.getProjectGeneration()](int result) {
+            if (auto* lane = safeThis.getComponent())
+                lane->handleContextMenuResult(hit, generation, result);
+        });
+}
 
-                            auto beforeChords = ct->getChords();
-                            ChordEvent dup = c;
-                            dup.id = juce::Time::currentTimeMillis();
-                            dup.startBeat = newStart;
-                            auto afterChords = beforeChords;
-                            afterChords.push_back(dup);
+void GlobalTrackOverviewLane::handleContextMenuResult(const HitTestResult& hit, uint64_t generation, int result)
+{
+    if (result == 0 || trackModel.getProjectGeneration() != generation || selectedType != hit.type
+        || selectedId != hit.intId || selectedMarkerStrId != hit.strId) return;
+    const auto* track = trackFor(hit.type);
+    if (!track || track->getId() != hit.trackId || (result != 3 && track->isLocked())) return;
 
-                            UndoActionHelper::performAtomic(&undoManager, new ModifyChordsUndoAction(trackModel, ct->getId(), beforeChords, afterChords, "Duplicate Chord"), "Duplicate Chord");
-                            break;
-                        }
-                    }
-                }
-            }
-            else if (hit.type == SelectedEventType::Mode)
-            {
-                if (auto* mt = trackModel.getModeTrack())
-                {
-                    for (const auto& m : mt->getModes())
-                    {
-                        if (m.id == hit.intId)
-                        {
-                            double newStart = m.startBeat + m.lengthBeats;
-                            if (!trackModel.canPlaceEvent(mt->getId(), newStart, m.lengthBeats))
-                                break;
-
-                            auto beforeModes = mt->getModes();
-                            ModeEvent dup = m;
-                            dup.id = juce::Time::currentTimeMillis();
-                            dup.startBeat = newStart;
-                            auto afterModes = beforeModes;
-                            afterModes.push_back(dup);
-
-                            UndoActionHelper::performAtomic(&undoManager, new ModifyModesUndoAction(trackModel, mt->getId(), beforeModes, afterModes, "Duplicate Mode"), "Duplicate Mode");
-                            break;
-                        }
-                    }
-                }
-            }
-            else if (hit.type == SelectedEventType::Marker)
-            {
-                if (auto* mkt = trackModel.getMarkerTrack())
-                {
-                    for (const auto& m : mkt->getMarkers())
-                    {
-                        if (m.id == hit.strId)
-                        {
-                            auto beforeMarkers = mkt->getMarkers();
-                            MarkerEvent dup = m;
-                            dup.id = juce::Uuid().toString();
-                            dup.startBeat += dup.lengthBeats;
-                            auto afterMarkers = beforeMarkers;
-                            afterMarkers.push_back(dup);
-
-                            UndoActionHelper::performAtomic(&undoManager, new ModifyMarkersUndoAction(trackModel, mkt->getId(), beforeMarkers, afterMarkers, "Duplicate Marker"), "Duplicate Marker");
-                            break;
-                        }
-                    }
-                }
-            }
-            else if (hit.type == SelectedEventType::TimeSignature)
-            {
-                if (auto* tst = trackModel.getTimeSignatureTrack())
-                {
-                    for (const auto& ts : tst->getTimeSignatures())
-                    {
-                        if (ts.id == hit.intId)
-                        {
-                            double newStart = ts.startBeat + ts.lengthBeats;
-                            if (!trackModel.canPlaceEvent(tst->getId(), newStart, ts.lengthBeats))
-                                break;
-
-                            auto beforeSigs = tst->getTimeSignatures();
-                            TimeSignatureEvent dup = ts;
-                            dup.id = juce::Time::currentTimeMillis();
-                            dup.startBeat = newStart;
-                            auto afterSigs = beforeSigs;
-                            afterSigs.push_back(dup);
-
-                            UndoActionHelper::performAtomic(&undoManager, new ModifyTimeSignaturesUndoAction(trackModel, tst->getId(), beforeSigs, afterSigs, "Duplicate Time Signature"), "Duplicate Time Signature");
-                            trackModel.triggerTimeSignaturesChanged();
-                            break;
-                        }
-                    }
-                }
-            }
-            repaint();
-        }
-        else if (result == 3)
-        {
+    switch (result)
+    {
+        case 1: openEditorForEvent(hit); break;
+        case 2: duplicateSelectedEvent(false); break;
+        case 3:
             midiModel.setLoopRange(hit.startBeat, hit.startBeat + hit.lengthBeats);
             midiModel.setLoopEnabled(true);
-        }
-        else if (result == 4)
-        {
-            deleteSelectedEvent();
-        }
-    });
+            break;
+        case 4: deleteSelectedEvent(); break;
+        default: break;
+    }
 }
 
 void GlobalTrackOverviewLane::openEditorForEvent(const HitTestResult& hit)
 {
-    juce::Component::SafePointer<GlobalTrackOverviewLane> safeThis(this);
+    if (!editable(hit.type)) return;
+    const auto stillEditable = [owner = juce::Component::SafePointer<GlobalTrackOverviewLane>(this),
+                                opened = trackModel.getProjectGeneration(), type = hit.type, id = hit.trackId] {
+        if (owner.getComponent() == nullptr || owner->trackModel.getProjectGeneration() != opened) return false;
+        const auto* target = owner->trackFor(type);
+        return target && target->getId() == id && !target->isLocked();
+    };
     if (hit.type == SelectedEventType::Chord)
     {
         if (auto* ct = trackModel.getChordTrack())
@@ -1598,21 +1538,16 @@ void GlobalTrackOverviewLane::openEditorForEvent(const HitTestResult& hit)
                 if (c.id == hit.intId)
                 {
                     int trackId = ct->getId();
-                    ChordEditorDialog::showModal(c, [this, safeThis, trackId, id = c.id](const juce::String& name, const juce::String& roman) {
-                        if (safeThis.getComponent() == nullptr) return;
+                    ChordEditorDialog::showModal(c, midiModel.getEffectiveLayoutAtBeat(c.startBeat, &trackModel),
+                        [this, stillEditable, trackId, id = c.id](const juce::String& name, const juce::String& roman) {
+                        if (!stillEditable()) return;
                         if (auto* ct = trackModel.getChordTrack())
                         {
                             auto oldChords = ct->getChords();
                             auto newChords = oldChords;
-                            for (auto& ch : newChords)
-                            {
-                                if (ch.id == id)
-                                {
-                                    ch.chordName = name;
-                                    ch.romanNumeral = roman;
-                                    break;
-                                }
-                            }
+                            const auto target = std::find_if(newChords.begin(), newChords.end(),
+                                [id](const auto& item) { return item.id == id; });
+                            if (target == newChords.end() || !target->setSymbol(name, roman)) return;
                             UndoActionHelper::performAtomic(&undoManager, new ModifyChordsUndoAction(trackModel, trackId, oldChords, newChords, "Edit Chord"), "Edit Chord");
                         }
                     });
@@ -1634,8 +1569,8 @@ void GlobalTrackOverviewLane::openEditorForEvent(const HitTestResult& hit)
                     int trackId = mt->getId();
 
                     ModeEditorDialog::showModal(m,
-                        [this, safeThis, id = m.id](const juce::String& name, const juce::String& tonic, int tonicPc, const juce::String& scaleName, juce::Colour col) {
-                            if (safeThis.getComponent() == nullptr) return;
+                        [this, stillEditable, id = m.id](const juce::String& name, const juce::String& tonic, int tonicPc, const juce::String& scaleName, juce::Colour col) {
+                            if (!stillEditable()) return;
                             if (auto* mt = trackModel.getModeTrack())
                             {
                                 for (auto& md : mt->getModes())
@@ -1654,8 +1589,8 @@ void GlobalTrackOverviewLane::openEditorForEvent(const HitTestResult& hit)
                                 }
                             }
                         },
-                        [this, safeThis, id = m.id, initialMode]() {
-                            if (safeThis.getComponent() == nullptr) return;
+                        [this, stillEditable, id = m.id, initialMode]() {
+                            if (!stillEditable()) return;
                             if (auto* mt = trackModel.getModeTrack())
                             {
                                 for (auto& md : mt->getModes())
@@ -1674,8 +1609,8 @@ void GlobalTrackOverviewLane::openEditorForEvent(const HitTestResult& hit)
                                 }
                             }
                         },
-                        [this, safeThis, trackId, oldModes]() {
-                            if (safeThis.getComponent() == nullptr) return;
+                        [this, stillEditable, trackId, oldModes]() {
+                            if (!stillEditable()) return;
                             if (auto* mt = trackModel.getModeTrack())
                             {
                                 auto newModes = mt->getModes();
@@ -1697,8 +1632,8 @@ void GlobalTrackOverviewLane::openEditorForEvent(const HitTestResult& hit)
                 if (m.id == hit.strId)
                 {
                     int trackId = mkt->getId();
-                    MarkerEditorDialog::showModal(m, [this, safeThis, trackId, strId = m.id](const juce::String& name, juce::Colour col) {
-                        if (safeThis.getComponent() == nullptr) return;
+                    MarkerEditorDialog::showModal(m, [this, stillEditable, trackId, strId = m.id](const juce::String& name, juce::Colour col) {
+                        if (!stillEditable()) return;
                         if (auto* mkt = trackModel.getMarkerTrack())
                         {
                             auto oldMarkers = mkt->getMarkers();
@@ -1729,8 +1664,8 @@ void GlobalTrackOverviewLane::openEditorForEvent(const HitTestResult& hit)
                 if (ts.id == hit.intId)
                 {
                     int trackId = tst->getId();
-                    TimeSigEditorDialog::showModal(ts, [this, safeThis, trackId, id = ts.id](int newNum, int newDen) {
-                        if (safeThis.getComponent() == nullptr) return;
+                    TimeSigEditorDialog::showModal(ts, [this, stillEditable, trackId, id = ts.id](int newNum, int newDen) {
+                        if (!stillEditable()) return;
                         if (auto* tst = trackModel.getTimeSignatureTrack())
                         {
                             auto oldSigs = tst->getTimeSignatures();

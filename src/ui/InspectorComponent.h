@@ -40,6 +40,11 @@ public:
         lblBracket.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
         lblBracket.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(lblBracket);
+
+        // Widths are measured from the glyphs. Leave the inter-column gap on
+        // the right only, instead of applying Label's padding on both sides.
+        for (auto* label : { &lblTitle, &lblMain, &lblBracket })
+            label->setBorderSize({ 0, 0, 0, 0 });
     }
 
     void setTitle(const juce::String& title)
@@ -205,11 +210,14 @@ public:
         {
             lblMain.setText(currentMainText, juce::dontSendNotification);
             const int actualTitleW = std::min(titleW, std::max(0, getWidth() - 50));
-            const int actualMainW = std::min(mainW, std::max(0, getWidth() - actualTitleW));
+            const int valueWidth = std::max(0, getWidth() - actualTitleW);
+            const int bracketWidth = hasBracketContent()
+                ? juce::GlyphArrangement::getStringWidthInt(lblBracket.getFont(), currentBracketText) + 2 : 0;
+            const int actualMainW = bracketWidth == 0 ? valueWidth
+                : std::min(mainW, valueWidth - std::min(bracketWidth, valueWidth / 2));
             lblTitle.setBounds(0, 0, actualTitleW, h);
-            lblMain.setBounds(actualTitleW, 0, actualMainW, h);
-            lblBracket.setBounds(actualTitleW + actualMainW, 0,
-                                 std::max(0, getWidth() - actualTitleW - actualMainW), h);
+            lblMain.setBounds(actualTitleW, 0, std::max(0, actualMainW - (bracketWidth ? 4 : 0)), h);
+            lblBracket.setBounds(actualTitleW + actualMainW, 0, valueWidth - actualMainW, h);
         }
     }
 
@@ -540,8 +548,33 @@ private:
     void clearDropFeedback();
     void moveSectionToDock(int sectionIndex, InspectorComponent& destination, int insertionIndex);
 
-    juce::Viewport viewport;
+    class PreviewViewport final : public juce::Viewport
+    {
+    public:
+        std::function<void()> onAreaChanged;
+        void visibleAreaChanged(const juce::Rectangle<int>&) override
+        {
+            if (onAreaChanged) onAreaChanged();
+        }
+    };
+    PreviewViewport viewport;
+    bool refreshReharm = true, refreshShape = true, refreshBorrowing = true;
+    bool refreshingPreviews = false;
+    void refreshVisiblePreviews();
+    void computeReharmonizationPreview();
+    void computeShapePreview(const std::vector<NoteEvent>&, bool editable);
+    void computeBorrowingPreview(const std::vector<NoteEvent>&, const MidiClip*, bool editable);
+    void visibilityChanged() override { refreshVisiblePreviews(); }
     juce::Component contentComp;
+    class HintLabel final : public juce::Label
+    {
+    public:
+        HintLabel();
+        int heightForWidth(int width) const;
+        void paint(juce::Graphics&) override;
+    private:
+        juce::TextLayout layoutForWidth(int width) const;
+    };
     class DockDropOverlay;
     std::unique_ptr<DockDropOverlay> dropOverlay;
     juce::Label lblEmptyDock;
@@ -567,7 +600,7 @@ private:
     juce::TextButton btnApplyCurrentMode { "Apply Mode" };
     juce::TextButton btnCustomScale { juce::String::fromUTF8(u8"+ 自定义音阶...") };
     juce::TextButton btnAnalyzeMode { "Analyze Track" };
-    juce::Label lblModeAnalysisConfidence;
+    HintLabel lblModeAnalysisConfidence;
 
     // 2b. Real-time Chord Detection Group
     juce::GroupComponent grpChordDetection { "grpChordDet", "Chord Analysis" };
@@ -585,7 +618,7 @@ private:
 
     // Audio Track module
     juce::GroupComponent grpAudioTrack { "grpAudioTrack", "Audio Track" };
-    juce::Label lblAudioStatus;
+    HintLabel lblAudioStatus;
     juce::TextButton btnImportAudio { "Import Audio..." };
     juce::Label lblAudioVolume;
     ChannelStripSlider audioVolumeSlider { ChannelSliderKind::Volume };
@@ -625,6 +658,7 @@ private:
     juce::TextButton btnShapeMinor7 { "m7" }, btnShapeHalfDiminished7 { "m7b5" };
     juce::TextButton btnVoicingExpand { "Expand" }, btnVoicingContract { "Contract" };
     juce::TextButton btnVoicingDrop2 { "Drop-2" };
+    juce::TextButton btnVoicingInvertUp { "Inv Up" }, btnVoicingInvertDown { "Inv Down" };
     std::array<juce::TextButton, 8> stackButtons;
 
     juce::GroupComponent grpQuickChord { "grpQuickChord", "Quick Chord" };
@@ -646,6 +680,9 @@ private:
     juce::ComboBox borrowingStyleCombo, borrowingSourceRootCombo, borrowingSourceScaleCombo;
     juce::ComboBox borrowingTargetRootCombo, borrowingScaleCombo, borrowingDegreeCombo;
     juce::TextEditor txtBorrowingPreview;
+    struct LongPreview;
+    std::unique_ptr<LongPreview> longPreview;
+    void setBorrowingPreview(const juce::String& text);
     juce::TextButton btnApplyBorrowing { "Apply" };
 
     // 5. Chord Track Inspector (Visible when active track is Chord Track)
@@ -653,17 +690,17 @@ private:
     juce::TextButton btnExtractChordsFromMidi { "Auto-Extract Chords From MIDI" };
     juce::Label lblChordDisplayMode;
     juce::ComboBox chordDisplayModeCombo;
-    juce::Label lblChordTrackInfo;
+    HintLabel lblChordTrackInfo;
 
     // 6. Mode Track Inspector (Visible when active track is Mode Track)
     juce::GroupComponent grpModeTrack { "grpModeTrk", "Mode Track Inspector" };
     juce::TextButton btnAnalyzeAndPopulateModes { "Analyze & Populate Modes" };
     juce::ToggleButton btnModeTrackOverride { juce::String::fromUTF8(u8"启用调式轨全局覆盖 (Mode Track Override)") };
-    juce::Label lblModeTrackInfo;
+    HintLabel lblModeTrackInfo;
 
     // 7. Marker Track Inspector (Visible when active track is Marker Track)
     juce::GroupComponent grpMarkerTrack { "grpMarkerTrk", "Marker Inspector (标记轨列表与属性)" };
-    juce::Label lblMarkerTrackInfo;
+    HintLabel lblMarkerTrackInfo;
     juce::ListBox markerListBox;
     class MarkerListModel : public juce::ListBoxModel
     {
@@ -695,11 +732,11 @@ private:
 
     // 8. Time Signature Track Inspector (Visible when active track is TimeSig Track)
     juce::GroupComponent grpTimeSigTrack { "grpTimeSigTrk", "拍号轨属性 (Time Signature)" };
-    juce::Label lblTimeSigInfo;
+    HintLabel lblTimeSigInfo;
 
     // 9. Folder Track Inspector (Visible when active track is Folder Track)
     juce::GroupComponent grpFolderTrack { "grpFolderTrk", "文件夹轨属性 (Folder Track)" };
-    juce::Label lblFolderTrackSummary;
+    HintLabel lblFolderTrackSummary;
     juce::Label lblFolderNotesTitle;
     juce::TextEditor txtFolderNotes;
 
@@ -749,6 +786,11 @@ private:
     juce::String analyzeChord(const std::vector<NoteEvent>& sel, juce::String& outRoman);
     void updateChordAnalysis(const std::vector<NoteEvent>& selected);
     void runModeRecommendation();
+    bool canWriteModeTrack() const
+    {
+        const auto* track = trackModel.getModeTrack();
+        return track == nullptr || !track->isLocked();
+    }
     void updateModePossibilities();
     void showModeCandidates(const AnalysisResult& result, bool fromSelection);
     void rebuildModeCandidateRows(int candidateToSelect = -1);

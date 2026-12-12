@@ -86,7 +86,10 @@ BuiltinSynth::BuiltinSynth()
     for (int i = 0; i < 32; ++i)
         synth.addVoice(new BuiltinSynthVoice());
 
+    pendingMidi.ensureSize(2048);
+    combinedMidi.ensureSize(8192);
     synth.addSound(new BuiltinSynthSound());
+    synth.setMinimumRenderingSubdivisionSize(1); // Respect short gates within one device block.
 }
 
 void BuiltinSynth::prepare(double sampleRate, int)
@@ -97,16 +100,19 @@ void BuiltinSynth::prepare(double sampleRate, int)
 
 void BuiltinSynth::renderNextBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages, int startSample, int numSamples)
 {
-    juce::MidiBuffer combined;
-    combined.addEvents(midiMessages, startSample, numSamples, 0);
-
+    const juce::MidiBuffer* events = &midiMessages;
     {
         const juce::ScopedLock sl(lock);
-        combined.addEvents(pendingMidi, startSample, numSamples, 0);
-        pendingMidi.clear();
+        if (!pendingMidi.isEmpty())
+        {
+            combinedMidi.clear();
+            combinedMidi.addEvents(midiMessages, startSample, numSamples, 0);
+            combinedMidi.addEvents(pendingMidi, startSample, numSamples, 0);
+            pendingMidi.clear();
+            events = &combinedMidi;
+        }
     }
-
-    synth.renderNextBlock(buffer, combined, startSample, numSamples);
+    synth.renderNextBlock(buffer, *events, startSample, numSamples);
 }
 
 void BuiltinSynth::allNotesOff()

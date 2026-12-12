@@ -19,13 +19,6 @@ constexpr double infinity = 1.0e12;
 
 int pitchClass(int pitch) { return (pitch % 12 + 12) % 12; }
 
-std::vector<std::vector<NoteEvent>> selectedGroups(const MidiModel& model)
-{
-    const double barLength = (double)model.getTimeSigNumerator() * 4.0
-        / (double)std::max(1, model.getTimeSigDenominator());
-    return groupSelectedHarmonyNotes(model.getSelectedNotes(), barLength);
-}
-
 std::optional<int> selectedGroupRoot(const std::vector<NoteEvent>& group,
                                      const MidiModel& model, TrackModel& tracks)
 {
@@ -62,6 +55,8 @@ juce::String targetFunction(int targetRoot, const IdentifiedChord& target,
             if (third == 3) numeral = numeral.toLowerCase();
             if (target.family == ChordFamily::Diminished)
                 numeral += juce::String::fromUTF8(u8"°");
+            else if (target.family == ChordFamily::HalfDiminished)
+                numeral += juce::String::fromUTF8(u8"ø");
             return "V/" + numeral;
         }
     }
@@ -70,29 +65,11 @@ juce::String targetFunction(int targetRoot, const IdentifiedChord& target,
 
 std::optional<int> parseChordRoot(const ChordEvent& chord)
 {
-    auto text = chord.chordName.trim().replace(juce::String::fromUTF8(u8"♯"), "#")
-                                      .replace(juce::String::fromUTF8(u8"♭"), "b");
-    if (text.isEmpty())
+    if (chord.chordName.trim().isEmpty())
         return chord.root >= 0 && chord.root < 12 ? std::optional<int>(chord.root) : std::nullopt;
-
-    if (text.length() == 0)
-        return std::nullopt;
-    const juce::juce_wchar letter = juce::CharacterFunctions::toUpperCase(text[0]);
-    int base = -1;
-    switch (letter)
-    {
-        case 'C': base = 0; break;
-        case 'D': base = 2; break;
-        case 'E': base = 4; break;
-        case 'F': base = 5; break;
-        case 'G': base = 7; break;
-        case 'A': base = 9; break;
-        case 'B': base = 11; break;
-        default: return std::nullopt;
-    }
-    if (text.length() > 1 && text[1] == '#') ++base;
-    if (text.length() > 1 && text[1] == 'b') --base;
-    return pitchClass(base);
+    int length = 0;
+    const auto root = ScaleDefinitions::readPitchClass(chord.chordName, &length);
+    return root >= 0 ? std::optional<int>(root) : std::nullopt;
 }
 
 std::vector<int> makeReferencePitches(const std::vector<NoteEvent>& group, int voiceCount)
@@ -225,16 +202,23 @@ int SecondaryDominant::countSelectedGroups(const MidiModel& model)
 std::optional<int> SecondaryDominant::inferTargetRoot(double groupBeat, const MidiModel& model,
                                                        TrackModel& tracks)
 {
+    std::optional<int> example;
     if (const auto* chordTrack = tracks.getChordTrack())
     {
         const ChordEvent* next = nullptr;
+        const ChordEvent* nextExample = nullptr;
         for (const auto& chord : chordTrack->getChords())
-            if (chord.startBeat > groupBeat + onsetTolerance
-                && (next == nullptr || chord.startBeat < next->startBeat))
-                next = &chord;
-        if (next != nullptr)
-            if (auto root = parseChordRoot(*next))
-                return root;
+        {
+            if (chord.startBeat <= groupBeat + onsetTolerance) continue;
+            auto& candidate = chordTrack->isExampleChord(chord) ? nextExample : next;
+            if (!candidate || chord.startBeat < candidate->startBeat) candidate = &chord;
+        }
+        if (next)
+            if (auto root = parseChordRoot(*next)) return root;
+        // Only an intact demonstration can supply a fallback, and only
+        // after checking the actual MIDI continuation below.
+        if (nextExample && chordTrack->hasUneditedExampleHarmony())
+            example = parseChordRoot(*nextExample);
     }
 
     // Search every clip of the active instrument so that a target just across a
@@ -244,9 +228,7 @@ std::optional<int> SecondaryDominant::inferTargetRoot(double groupBeat, const Mi
         candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const NoteEvent& note) {
             return note.isMuted || note.startBeat <= groupBeat + onsetTolerance;
         }), candidates.end());
-        const double barLength = (double)model.getTimeSigNumerator() * 4.0
-            / (double)std::max(1, model.getTimeSigDenominator());
-        for (const auto& group : groupSelectedHarmonyNotes(candidates, barLength))
+        for (const auto& group : groupSelectedHarmonyNotes(candidates, tracks))
         {
             std::set<int> classes;
             for (const auto& note : group) classes.insert(pitchClass(note.pitch));
@@ -281,7 +263,8 @@ std::optional<int> SecondaryDominant::inferTargetRoot(double groupBeat, const Mi
             if (!clip.isMuted)
                 accompaniment.insert(accompaniment.end(), clip.notes.begin(), clip.notes.end());
     }
-    return findInNotes(std::move(accompaniment));
+    if (auto root = findInNotes(std::move(accompaniment))) return root;
+    return example;
 }
 
 SecondaryDominantResult SecondaryDominant::prepare(const MidiModel& model, TrackModel& tracks,
@@ -300,7 +283,7 @@ SecondaryDominantResult SecondaryDominant::prepare(const MidiModel& model, Track
 
     const bool blockChord = options.targetSource == SecondaryDominantTargetSource::SelectedChords
         || options.targetSource == SecondaryDominantTargetSource::ManualRoot;
-    auto groups = selectedGroups(model);
+    std::vector<std::vector<NoteEvent>> groups;
     if (blockChord)
     {
         auto selected = model.getSelectedNotes();
@@ -314,13 +297,14 @@ SecondaryDominantResult SecondaryDominant::prepare(const MidiModel& model, Track
     }
     else if (options.targetSource == SecondaryDominantTargetSource::SelectedNotes)
     {
-        groups.clear();
         for (const auto& note : model.getSelectedNotes())
             groups.push_back({ note });
         std::stable_sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) {
             return a.front().startBeat < b.front().startBeat;
         });
     }
+    else
+        groups = groupSelectedHarmonyNotes(model.getSelectedNotes(), tracks);
     result.groupCount = (int)groups.size();
     auto reject = [&result](const juce::String& error) {
         SecondaryDominantResult failed;
@@ -438,6 +422,9 @@ SecondaryDominantResult SecondaryDominant::prepare(const MidiModel& model, Track
             return reject(juce::String::fromUTF8(u8"无法在当前片段范围内补全和弦音。"));
         const float velocity = std::accumulate(group.begin(), group.end(), 0.0f,
             [](float sum, const NoteEvent& n) { return sum + n.velocity; }) / group.size();
+        const auto channel = group.front().midiChannel;
+        const bool commonChannel = std::all_of(group.begin(), group.end(),
+            [channel](const auto& n) { return n.midiChannel == channel; });
         for (int voice = 0; voice < voiceCount; ++voice)
         {
             if (used[voice]) continue;
@@ -446,6 +433,7 @@ SecondaryDominantResult SecondaryDominant::prepare(const MidiModel& model, Track
             added.startBeat = startBeat;
             added.lengthBeats = length;
             added.velocity = velocity;
+            if (commonChannel) added.midiChannel = channel;
             added.isMuted = std::all_of(group.begin(), group.end(), [](const NoteEvent& n) { return n.isMuted; });
             added.isSelected = true;
             result.addedNotes.push_back(added);

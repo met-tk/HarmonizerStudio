@@ -1,4 +1,6 @@
 #include "ModeAnalyzer.h"
+#include "TrackModel.h"
+#include <tuple>
 #include <cmath>
 #include <numeric>
 #include <algorithm>
@@ -13,35 +15,25 @@ static const std::vector<float> KK_MINOR = { 6.33f, 2.68f, 3.52f, 5.38f, 2.60f, 
 
 float ModeAnalyzer::getScalePrior(const juce::String& scaleName)
 {
-    if (scaleName.containsIgnoreCase("Pentatonic"))
-        return 0.60f;
-    if (scaleName.containsIgnoreCase("Blues"))
-        return 0.50f;
-    if (scaleName.containsIgnoreCase("Ionian") || scaleName.containsIgnoreCase("Major"))
-        return 1.00f;
-    if (scaleName.containsIgnoreCase("Aeolian") || scaleName.containsIgnoreCase("Natural Minor"))
-        return 0.92f;
-    if (scaleName.containsIgnoreCase("Harmonic Minor"))
-        return 0.85f;
-    if (scaleName.containsIgnoreCase("Melodic Minor"))
-        return 0.70f;
-    if (scaleName.containsIgnoreCase("Dorian") || scaleName.containsIgnoreCase("Mixolydian"))
-        return 0.38f;
-    if (scaleName.containsIgnoreCase("Lydian"))
-        return 0.30f;
-    if (scaleName.containsIgnoreCase("Phrygian"))
-        return 0.28f;
-    if (scaleName.containsIgnoreCase("Locrian"))
-        return 0.15f;
+    // These are the canonical built-in names. An arbitrary user scale called
+    // "Major" or "My Dorian" must be scored from its own intervals.
+    if (scaleName == "Major Pentatonic" || scaleName == "Minor Pentatonic") return 0.60f;
+    if (scaleName == "Blues Scale") return 0.50f;
+    if (scaleName == "Ionian (Natural Major)") return 1.00f;
+    if (scaleName == "Aeolian (Natural Minor)") return 0.92f;
+    if (scaleName == "Harmonic Minor") return 0.85f;
+    if (scaleName == "Melodic Minor (Ascending)") return 0.70f;
+    if (scaleName == "Dorian" || scaleName == "Mixolydian") return 0.38f;
+    if (scaleName == "Lydian") return 0.30f;
+    if (scaleName == "Phrygian") return 0.28f;
+    if (scaleName == "Locrian") return 0.15f;
     return 0.35f;
 }
 
 std::vector<float> ModeAnalyzer::getScaleProfile(const juce::String& scaleName, const std::vector<int>& intervals)
 {
-    if (scaleName.containsIgnoreCase("Ionian") || (scaleName.containsIgnoreCase("Major") && !scaleName.containsIgnoreCase("Pentatonic")))
-        return KK_MAJOR;
-    if (scaleName.containsIgnoreCase("Aeolian") || (scaleName.containsIgnoreCase("Minor") && !scaleName.containsIgnoreCase("Harmonic") && !scaleName.containsIgnoreCase("Melodic") && !scaleName.containsIgnoreCase("Pentatonic")))
-        return KK_MINOR;
+    if (scaleName == "Ionian (Natural Major)") return KK_MAJOR;
+    if (scaleName == "Aeolian (Natural Minor)" || scaleName == "Yonanuki Minor") return KK_MINOR;
 
     std::vector<float> profile(12, 0.1f);
     profile[0] = 6.4f; // Tonic
@@ -80,7 +72,7 @@ float ModeAnalyzer::pearsonCorrelation(const std::vector<float>& vec1, const std
     return num / std::sqrt(d1 * d2);
 }
 
-std::vector<float> ModeAnalyzer::extractFeatures(const std::vector<NoteEvent>& notes, double barLengthBeats)
+std::vector<float> ModeAnalyzer::extractFeatures(const std::vector<NoteEvent>& notes, double barLengthBeats, const TrackModel* timeline)
 {
     std::vector<float> durationWeights(12, 0.0f);
     std::vector<float> metricWeights(12, 0.0f);
@@ -90,13 +82,22 @@ std::vector<float> ModeAnalyzer::extractFeatures(const std::vector<NoteEvent>& n
     if (totalNotes == 0)
         return std::vector<float>(12, 1.0f / 12.0f);
 
-    double barLen = (barLengthBeats > 0.5) ? barLengthBeats : 4.0;
+    double barLen = (barLengthBeats > 0.0) ? barLengthBeats : 4.0;
     std::vector<const NoteEvent*> chronological;
     chronological.reserve(notes.size());
     for (const auto& note : notes) chronological.push_back(&note);
-    std::stable_sort(chronological.begin(), chronological.end(), [](const auto* a, const auto* b) {
-        return a->startBeat < b->startBeat;
+    std::sort(chronological.begin(), chronological.end(), [](const auto* a, const auto* b) {
+        return std::tie(a->startBeat, a->pitch, a->lengthBeats, a->velocity)
+             < std::tie(b->startBeat, b->pitch, b->lengthBeats, b->velocity);
     });
+    // Extend the existing head and tail windows to include complete onsets.
+    // The ordering of simultaneous messages in an SMF carries no accent.
+    const auto head = std::min(totalNotes, std::max(4, (int)(totalNotes * 0.2f))) - 1;
+    const auto tail = std::min(totalNotes - 1, (int)(totalNotes * 0.85f));
+    const double headEnd = chronological[(size_t)head]->startBeat;
+    const double tailStart = chronological[(size_t)tail]->startBeat;
+    BarSpan localBar;
+    localBar.endBeat = 0.0;
     for (int idx = 0; idx < totalNotes; ++idx)
     {
         const auto& n = *chronological[(size_t)idx];
@@ -108,7 +109,13 @@ std::vector<float> ModeAnalyzer::extractFeatures(const std::vector<NoteEvent>& n
         durationWeights[pc] += baseW;
 
         // Metric accentuation: downbeat and mid-bar accentuation based on dynamic meter
-        double beatInBar = std::fmod(n.startBeat, barLen);
+        if (timeline && n.startBeat >= localBar.endBeat)
+        {
+            localBar = timeline->getBarAtBeat(n.startBeat);
+            barLen = localBar.lengthBeats;
+        }
+        const double beatInBar = timeline ? n.startBeat - localBar.startBeat
+                                          : std::fmod(n.startBeat, barLen);
         if (beatInBar < 0.2)
             metricWeights[pc] += baseW * 2.2f;
         else if (std::abs(beatInBar - (barLen * 0.5)) < 0.2)
@@ -117,7 +124,7 @@ std::vector<float> ModeAnalyzer::extractFeatures(const std::vector<NoteEvent>& n
             metricWeights[pc] += baseW * 0.8f;
 
         // Head/tail cadence anchoring
-        if (idx < std::max(4, (int)(totalNotes * 0.2f)) || idx >= (int)(totalNotes * 0.85f))
+        if (n.startBeat <= headEnd || n.startBeat >= tailStart)
             headTailWeights[pc] += baseW * 1.8f;
         else
             headTailWeights[pc] += baseW * 0.5f;
@@ -140,7 +147,7 @@ std::vector<float> ModeAnalyzer::extractFeatures(const std::vector<NoteEvent>& n
     return combined;
 }
 
-AnalysisResult ModeAnalyzer::analyze(const std::vector<NoteEvent>& notes, int topK, double barLengthBeats)
+AnalysisResult ModeAnalyzer::analyze(const std::vector<NoteEvent>& notes, int topK, double barLengthBeats, const TrackModel* timeline)
 {
     AnalysisResult res;
     if (notes.empty())
@@ -149,18 +156,15 @@ AnalysisResult ModeAnalyzer::analyze(const std::vector<NoteEvent>& notes, int to
         return res;
     }
 
-    auto observedVec = extractFeatures(notes, barLengthBeats);
+    auto observedVec = extractFeatures(notes, barLengthBeats, timeline);
     res.pitchDistribution = observedVec;
 
-    auto allScales = ScaleDefinitions::getAllScales();
-    static const char* pitchNames[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+    const auto& allScales = ScaleDefinitions::getAllScales();
 
     std::vector<ModeCandidate> candidates;
 
     for (int tonicPc = 0; tonicPc < 12; ++tonicPc)
     {
-        juce::String tonicName = pitchNames[tonicPc];
-
         for (const auto& sc : allScales)
         {
             auto profile = getScaleProfile(sc.name, sc.intervals);
@@ -195,19 +199,19 @@ AnalysisResult ModeAnalyzer::analyze(const std::vector<NoteEvent>& notes, int to
                 finalScore *= 0.92f;
 
             ModeCandidate cand;
-            cand.tonic = tonicName;
+            cand.tonic = ScaleDefinitions::getPreferredTonicName(tonicPc, sc.name);
             cand.tonicPc = tonicPc;
             cand.scaleName = sc.name;
             cand.correlation = r;
             cand.inScaleRatio = inScaleCov * 100.0f;
             cand.combinedScore = finalScore;
-            cand.label = tonicName + " " + sc.name + " (" + juce::String((int)finalScore) + "%)";
+            cand.label = cand.tonic + " " + sc.name + " (" + juce::String((int)finalScore) + "%)";
 
             candidates.push_back(cand);
         }
     }
 
-    std::sort(candidates.begin(), candidates.end(), [](const ModeCandidate& a, const ModeCandidate& b) {
+    std::stable_sort(candidates.begin(), candidates.end(), [](const ModeCandidate& a, const ModeCandidate& b) {
         return a.combinedScore > b.combinedScore;
     });
 
@@ -281,13 +285,13 @@ AnalysisResult ModeAnalyzer::analyzeSelection(const std::vector<NoteEvent>& note
                 ++res.exactMatchCount;
 
             int characteristic = -1;
-            if (scale.name.startsWithIgnoreCase("Dorian")) characteristic = 9;
-            else if (scale.name.startsWithIgnoreCase("Phrygian")) characteristic = 1;
-            else if (scale.name.startsWithIgnoreCase("Lydian")) characteristic = 6;
-            else if (scale.name.startsWithIgnoreCase("Mixolydian")) characteristic = 10;
-            else if (scale.name.startsWithIgnoreCase("Locrian")) characteristic = 6;
-            else if (scale.name.startsWithIgnoreCase("Harmonic Minor")) characteristic = 11;
-            else if (scale.name.startsWithIgnoreCase("Melodic Minor")) characteristic = 9;
+            if (scale.name == "Dorian") characteristic = 9;
+            else if (scale.name == "Phrygian") characteristic = 1;
+            else if (scale.name == "Lydian") characteristic = 6;
+            else if (scale.name == "Mixolydian") characteristic = 10;
+            else if (scale.name == "Locrian") characteristic = 6;
+            else if (scale.name == "Harmonic Minor") characteristic = 11;
+            else if (scale.name == "Melodic Minor (Ascending)") characteristic = 9;
 
             const float tonicEvidence = res.pitchDistribution[tonicPc];
             const float bassEvidence = simultaneous && bassPc == tonicPc ? 1.0f : 0.0f;
@@ -297,7 +301,7 @@ AnalysisResult ModeAnalyzer::analyzeSelection(const std::vector<NoteEvent>& note
 
             ModeCandidate candidate;
             candidate.tonicPc = tonicPc;
-            candidate.tonic = ScaleDefinitions::getPitchName(tonicPc);
+            candidate.tonic = ScaleDefinitions::getPreferredTonicName(tonicPc, scale.name);
             candidate.scaleName = scale.name;
             candidate.inScaleRatio = coverage * 100.0f;
             // A ranking score, not a calibrated probability of the musical key.

@@ -14,10 +14,12 @@ enum class ReharmonizationAlgorithm
     ChromaticMediant = 3,
     FunctionalSubstitution = 4,
     BackdoorDominant = 5,
-    SmoothDiatonic = 6
+    SmoothDiatonic = 6,
+    NegativeHarmony = 7,
+    AxisSubstitution = 8
 };
 
-inline constexpr int kReharmonizationAlgorithmCount = 7;
+inline constexpr int kReharmonizationAlgorithmCount = 9;
 
 struct ReharmonizationResult
 {

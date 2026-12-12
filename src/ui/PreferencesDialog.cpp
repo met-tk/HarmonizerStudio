@@ -3,12 +3,60 @@
 #include "../core/Localization.h"
 #include "../core/GeneralSettings.h"
 #include <algorithm>
+#include <cmath>
 
 namespace Harmonizer
 {
 
 namespace
 {
+// Keep the tab bar accessible if the display's logical work area is small.
+class PreferencesPage final : public juce::Viewport, private juce::FocusChangeListener
+{
+public:
+    PreferencesPage(juce::Component& page, int minimumHeight)
+        : minHeight(minimumHeight)
+    {
+        setViewedComponent(&page, false);
+        juce::Desktop::getInstance().addFocusChangeListener(this);
+    }
+
+    ~PreferencesPage() override
+    {
+        juce::Desktop::getInstance().removeFocusChangeListener(this);
+    }
+
+    void resized() override
+    {
+        juce::Viewport::resized();
+        if (auto* page = getViewedComponent())
+        {
+            constexpr int minWidth = 580;
+            const int scrollBar = getScrollBarThickness();
+            const int width = getWidth() - (getHeight() < minHeight ? scrollBar : 0);
+            const int height = getHeight() - (getWidth() < minWidth ? scrollBar : 0);
+            page->setSize(std::max(minWidth, width), std::max(minHeight, height));
+        }
+    }
+
+private:
+    void globalFocusChanged(juce::Component* focused) override
+    {
+        auto* page = getViewedComponent();
+        if (!isShowing() || !focused || !page || !page->isParentOf(focused))
+            return;
+
+        // Keep tab navigation usable when the display is shorter than the page.
+        const auto view = getViewArea();
+        const auto target = page->getLocalArea(focused, focused->getLocalBounds()).expanded(4);
+        if (!view.contains(target))
+            setViewPosition(std::min(target.getX(), std::max(view.getX(), target.getRight() - view.getWidth())),
+                            std::min(target.getY(), std::max(view.getY(), target.getBottom() - view.getHeight())));
+    }
+
+    const int minHeight;
+};
+
 class PresetNameDialog final : public juce::Component
 {
 public:
@@ -21,6 +69,7 @@ public:
     {
         lblPrompt.setText(prompt, juce::dontSendNotification);
         lblPrompt.setFont(CubaseTheme::getFont(13.5f));
+        lblPrompt.setMinimumHorizontalScale(1.0f);
         lblPrompt.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
         lblPrompt.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(lblPrompt);
@@ -43,7 +92,8 @@ public:
         nameEditor.onEscapeKey = [this]() { close(0); };
         addAndMakeVisible(nameEditor);
 
-        lblError.setFont(CubaseTheme::getFont(11.5f));
+        lblError.setFont(CubaseTheme::getFont(12.5f));
+        lblError.setMinimumHorizontalScale(1.0f);
         lblError.setColour(juce::Label::textColourId, CubaseTheme::accentOrange());
         lblError.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(lblError);
@@ -56,7 +106,7 @@ public:
         btnCancel.onClick = [this]() { close(0); };
         addAndMakeVisible(btnCancel);
 
-        setSize(480, 218);
+        setSize(480, 240);
     }
 
     void paint(juce::Graphics& g) override
@@ -67,13 +117,13 @@ public:
     void resized() override
     {
         auto area = getLocalBounds().reduced(24, 20);
-        lblPrompt.setBounds(area.removeFromTop(26));
+        lblPrompt.setBounds(area.removeFromTop(34));
         area.removeFromTop(10);
         lblName.setBounds(area.removeFromTop(20));
         area.removeFromTop(4);
         nameEditor.setBounds(area.removeFromTop(34));
         area.removeFromTop(6);
-        lblError.setBounds(area.removeFromTop(24));
+        lblError.setBounds(area.removeFromTop(38));
 
         auto buttons = area.removeFromBottom(34);
         btnCancel.setBounds(buttons.removeFromRight(100));
@@ -136,12 +186,15 @@ KeyCaptureDialog::KeyCaptureDialog(std::function<void(const juce::KeyPress&)> on
     : assignCallback(std::move(onKeyAssigned))
 {
     lblInstruction.setText(tr("Press any key combination on your keyboard:"), juce::dontSendNotification);
+    lblInstruction.setFont(CubaseTheme::getFont(13.5f));
+    lblInstruction.setMinimumHorizontalScale(1.0f);
     lblInstruction.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     lblInstruction.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(lblInstruction);
 
     lblKeyDisplay.setText(tr("Waiting for input..."), juce::dontSendNotification);
-    lblKeyDisplay.setFont(juce::FontOptions(18.0f).withStyle("bold"));
+    lblKeyDisplay.setFont(CubaseTheme::getFont(18.0f, true));
+    lblKeyDisplay.setMinimumHorizontalScale(1.0f);
     lblKeyDisplay.setColour(juce::Label::textColourId, CubaseTheme::accentCyan());
     lblKeyDisplay.setColour(juce::Label::backgroundColourId, CubaseTheme::bgDeep());
     lblKeyDisplay.setColour(juce::Label::outlineColourId, CubaseTheme::borderBright());
@@ -179,7 +232,7 @@ void KeyCaptureDialog::paint(juce::Graphics& g)
 void KeyCaptureDialog::resized()
 {
     auto area = getLocalBounds().reduced(16);
-    lblInstruction.setBounds(area.removeFromTop(26));
+    lblInstruction.setBounds(area.removeFromTop(36));
     area.removeFromTop(10);
     lblKeyDisplay.setBounds(area.removeFromTop(44));
     area.removeFromTop(16);
@@ -218,9 +271,13 @@ void KeyCaptureDialog::showModal(std::function<void(const juce::KeyPress&)> onKe
 PreferencesComponent::PreferencesComponent(AudioEngine& engine)
     : audioEngine(engine)
 {
+    const auto addPage = [this](const juce::String& title, juce::Component& page, int minHeight) {
+        tabbedComponent.addTab(title, CubaseTheme::bgPanel(), new PreferencesPage(page, minHeight), true);
+    };
+
     // 0. General Tab
     generalTab = std::make_unique<GeneralTab>(audioEngine);
-    tabbedComponent.addTab(tr("General"), CubaseTheme::bgPanel(), generalTab.get(), false);
+    addPage(tr("General"), *generalTab, 440);
 
     // 1. Audio Tab
     audioSetupComp = std::make_unique<juce::AudioDeviceSelectorComponent>(
@@ -229,25 +286,25 @@ PreferencesComponent::PreferencesComponent(AudioEngine& engine)
         1, 2, // min, max output
         true, true, true, false
     );
-    tabbedComponent.addTab(tr("Audio Hardware"), CubaseTheme::bgPanel(), audioSetupComp.get(), false);
+    addPage(tr("Audio Hardware"), *audioSetupComp, 540);
 
     // 2. VST Tab
     vstTab = std::make_unique<VstTab>(audioEngine.getVstHostManager());
-    tabbedComponent.addTab(tr("VST3 Plugins"), CubaseTheme::bgPanel(), vstTab.get(), false);
+    addPage(tr("VST3 Plugins"), *vstTab, 350);
 
     // 3. Shortcuts Tab
     shortcutsTab = std::make_unique<ShortcutsTab>();
-    tabbedComponent.addTab(tr("Keyboard Shortcuts"), CubaseTheme::bgPanel(), shortcutsTab.get(), false);
+    addPage(tr("Keyboard Shortcuts"), *shortcutsTab, 220);
 
     // 4. Appearance / Theme Tab
     themeTab = std::make_unique<ThemeTab>();
-    tabbedComponent.addTab(tr("Appearance / Colors"), CubaseTheme::bgPanel(), themeTab.get(), false);
+    addPage(tr("Appearance / Colors"), *themeTab, 536);
 
     // 5. Language Tab
     languageTab = std::make_unique<LanguageTab>([this]() {
         updateTabTitles();
     });
-    tabbedComponent.addTab(tr("Language"), CubaseTheme::bgPanel(), languageTab.get(), false);
+    addPage(tr("Language"), *languageTab, 160);
 
     tabbedComponent.getTabbedButtonBar().setColour(juce::TabbedButtonBar::tabTextColourId, CubaseTheme::textPrimary());
     tabbedComponent.getTabbedButtonBar().setColour(juce::TabbedButtonBar::frontTextColourId, CubaseTheme::textPrimary());
@@ -260,6 +317,7 @@ PreferencesComponent::PreferencesComponent(AudioEngine& engine)
 PreferencesComponent::~PreferencesComponent()
 {
     CubaseTheme::removeListener(this);
+    tabbedComponent.clearTabs();
 }
 
 void PreferencesComponent::themeChanged()
@@ -405,6 +463,7 @@ PreferencesComponent::VstTab::VstTab(VstHostManager& host)
     addAndMakeVisible(btnRetryFailed);
     scanStatus.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     scanStatus.setFont(CubaseTheme::getFont(12.0f));
+    scanStatus.setMinimumHorizontalScale(1.0f);
     addAndMakeVisible(scanStatus);
     startTimer(200);
     timerCallback();
@@ -447,6 +506,7 @@ void PreferencesComponent::VstTab::themeChanged()
     pathListBox.setColour(juce::ListBox::outlineColourId, CubaseTheme::borderSubtle());
     pluginListBox.setColour(juce::ListBox::backgroundColourId, CubaseTheme::bgDeep());
     pluginListBox.setColour(juce::ListBox::outlineColourId, CubaseTheme::borderSubtle());
+    scanStatus.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     pathListBox.repaint();
     pluginListBox.repaint();
     repaint();
@@ -457,16 +517,10 @@ void PreferencesComponent::VstTab::paint(juce::Graphics& g)
     g.setColour(CubaseTheme::bgPanel());
     g.fillAll();
 
-    auto area = getLocalBounds().reduced(16);
     g.setColour(CubaseTheme::accentOrange());
-    g.setFont(juce::FontOptions(13.0f).withStyle("bold"));
-    g.drawText(tr("VST3 Search Directories:"), area.removeFromTop(20), juce::Justification::centredLeft);
-
-    area.removeFromTop(105); // space occupied by path list and buttons
-
-    g.setColour(CubaseTheme::accentOrange());
-    g.setFont(juce::FontOptions(13.0f).withStyle("bold"));
-    g.drawText(tr("Installed Plugins:"), area.removeFromTop(20), juce::Justification::centredLeft);
+    g.setFont(CubaseTheme::getFont(13.0f, true));
+    g.drawText(tr("VST3 Search Directories:"), pathHeader, juce::Justification::centredLeft);
+    g.drawText(tr("Installed Plugins:"), pluginHeader, juce::Justification::centredLeft);
 }
 
 void PreferencesComponent::VstTab::resized()
@@ -474,10 +528,11 @@ void PreferencesComponent::VstTab::resized()
     auto area = getLocalBounds().reduced(16);
 
     // Section 1: Search Paths Header
-    area.removeFromTop(22);
+    pathHeader = area.removeFromTop(22);
+    area.removeFromTop(4);
 
     auto pathRow = area.removeFromTop(80);
-    pathListBox.setBounds(pathRow.removeFromLeft(pathRow.getWidth() - 120));
+    pathListBox.setBounds(pathRow.removeFromLeft(pathRow.getWidth() - 138));
     pathRow.removeFromLeft(8);
 
     btnAddPath.setBounds(pathRow.removeFromTop(24));
@@ -489,7 +544,8 @@ void PreferencesComponent::VstTab::resized()
     area.removeFromTop(16);
 
     // Section 2: Plugins Header & Scan Buttons
-    area.removeFromTop(22);
+    pluginHeader = area.removeFromTop(22);
+    area.removeFromTop(4);
     auto scanRow = area.removeFromTop(32);
     btnRescan.setBounds(scanRow.removeFromRight(170));
     scanRow.removeFromRight(8);
@@ -498,8 +554,9 @@ void PreferencesComponent::VstTab::resized()
     btnClearPlugins.setBounds(scanRow.removeFromRight(130));
 
     area.removeFromTop(6);
-    auto statusRow = area.removeFromTop(28);
-    btnRetryFailed.setBounds(statusRow.removeFromRight(130));
+    auto statusRow = area.removeFromTop(38);
+    btnRetryFailed.setBounds(statusRow.removeFromRight(130).reduced(0, 4));
+    statusRow.removeFromRight(8);
     scanStatus.setBounds(statusRow);
     area.removeFromTop(6);
     pluginListBox.setBounds(area);
@@ -603,19 +660,17 @@ public:
         g.setColour(CubaseTheme::borderSubtle());
         g.drawHorizontalLine(bounds.getBottom() - 1, 0.0f, (float)bounds.getWidth());
 
-        int rightButtonsW = 195;
-        int avail = bounds.getWidth() - rightButtonsW - 16;
-        int nameW = std::clamp((int)(avail * 0.45f), 130, 220);
-        int keyX = 10 + nameW + 10;
-        int keyW = std::max(60, avail - nameW - 14);
+        auto textArea = bounds.withLeft(10).withRight(btnAdd.getX() - 8);
+        const auto nameArea = textArea.removeFromLeft(std::min(220, textArea.getWidth() * 45 / 100));
+        textArea.removeFromLeft(10);
 
         // Command Name - 100% solid, crisp, high contrast
         g.setColour(CubaseTheme::textPrimary());
         g.setFont(CubaseTheme::getFont(12.0f, true));
-        g.drawText(tr(command.name), 10, 0, nameW, bounds.getHeight(), juce::Justification::centredLeft, false);
+        g.drawFittedText(tr(command.name), nameArea, juce::Justification::centredLeft, 2, 1.0f);
 
         // Current Shortcut keys
-        auto keyArea = juce::Rectangle<float>((float)keyX, 4.0f, (float)keyW, (float)bounds.getHeight() - 8.0f);
+        const auto keyArea = textArea.reduced(0, 4).toFloat();
         g.setColour(CubaseTheme::bgDeep());
         g.fillRoundedRectangle(keyArea, 3.0f);
         g.setColour(CubaseTheme::borderBright());
@@ -627,8 +682,8 @@ public:
             : (CubaseTheme::isDarkTheme() ? CubaseTheme::accentCyan() : CubaseTheme::accentBlue());
         g.setColour(keyTextColor);
         g.setFont(CubaseTheme::getFont(11.5f, !isDisabled));
-        g.drawText(command.getDisplayString().isEmpty() ? ("(" + tr("None") + ")") : tr(command.getDisplayString()),
-                   keyArea.toNearestInt(), juce::Justification::centred, false);
+        g.drawFittedText(command.getDisplayString().isEmpty() ? ("(" + tr("None") + ")") : tr(command.getDisplayString()),
+                         keyArea.toNearestInt().reduced(5, 1), juce::Justification::centred, 2, 1.0f);
     }
 
     void resized() override
@@ -668,7 +723,7 @@ PreferencesComponent::ShortcutsTab::ShortcutsTab()
     addAndMakeVisible(btnResetAll);
 
     commandListBox.setModel(this);
-    commandListBox.setRowHeight(34);
+    commandListBox.setRowHeight(40);
     commandListBox.setColour(juce::ListBox::backgroundColourId, CubaseTheme::bgDeep());
     commandListBox.setColour(juce::ListBox::outlineColourId, CubaseTheme::borderSubtle());
     addAndMakeVisible(commandListBox);
@@ -805,7 +860,7 @@ void ThemeColourButton::paintButton(juce::Graphics& g, bool isMouseOver, bool is
     g.setColour((isEnabled() ? CubaseTheme::textPrimary() : CubaseTheme::textSecondary().withAlpha(0.5f)));
     g.setFont(CubaseTheme::getFont(11.5f));
     g.drawFittedText(getButtonText(), 37, 1, std::max(0, getWidth() - 44), getHeight() - 2,
-                     juce::Justification::centredLeft, 1, 0.82f);
+                     juce::Justification::centredLeft, 2, 1.0f);
 }
 
 PreferencesComponent::ThemeTab::ThemeTab()
@@ -1343,6 +1398,30 @@ void PreferencesComponent::LanguageTab::themeChanged()
 //==============================================================================
 // General Preferences Tab
 //==============================================================================
+void PreferencesComponent::GeneralTab::HintLabel::placeIn(juce::Rectangle<int>& remaining)
+{
+    if (remaining.isEmpty())
+        return;
+
+    auto colour = findColour(juce::Label::textColourId);
+    if (CubaseTheme::getContrastRatio(CubaseTheme::bgPanel(), colour) < 2.5f)
+        colour = CubaseTheme::textOn(CubaseTheme::bgPanel());
+
+    juce::AttributedString text;
+    text.setJustification(juce::Justification::topLeft);
+    text.setWordWrap(Localization::getInstance().getLanguage() == Language::SimplifiedChinese
+                         ? juce::AttributedString::byChar : juce::AttributedString::byWord);
+    text.setLineSpacing(4.0f);
+    text.append(getText(), getFont(), colour);
+    layout.createLayout(text, static_cast<float>(remaining.getWidth()));
+    setBounds(remaining.removeFromTop(static_cast<int>(std::ceil(layout.getHeight())) + 4));
+}
+
+void PreferencesComponent::GeneralTab::HintLabel::paint(juce::Graphics& g)
+{
+    layout.draw(g, getLocalBounds().toFloat().reduced(0.0f, 2.0f));
+}
+
 PreferencesComponent::GeneralTab::GeneralTab(AudioEngine& engine)
     : audioEngine(engine)
 {
@@ -1358,7 +1437,7 @@ PreferencesComponent::GeneralTab::GeneralTab(AudioEngine& engine)
         else if (id == 3) GeneralSettings::getInstance().setMidiPartOpenMode(MidiPartOpenMode::MainScreen);
     };
     addAndMakeVisible(midiPartOpenCombo);
-    lblTip.setFont(CubaseTheme::getFont(11.0f, false));
+    lblTip.setFont(CubaseTheme::getFont(12.5f));
     lblTip.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     addAndMakeVisible(lblTip);
 
@@ -1371,7 +1450,7 @@ PreferencesComponent::GeneralTab::GeneralTab(AudioEngine& engine)
         audioEngine.setPausePlayheadMode(mode);
     };
     addAndMakeVisible(pausePlayheadCombo);
-    lblPausePlayheadTip.setFont(CubaseTheme::getFont(11.0f, false));
+    lblPausePlayheadTip.setFont(CubaseTheme::getFont(12.5f));
     addAndMakeVisible(lblPausePlayheadTip);
 
     lblDefaultInstTitle.setFont(CubaseTheme::getFont(13.0f, true));
@@ -1424,6 +1503,12 @@ PreferencesComponent::GeneralTab::GeneralTab(AudioEngine& engine)
                     target = t.get();
                     break;
                 }
+        if (target != nullptr && target->isLocked())
+        {
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                tr("Instrument"), tr("Select an unlocked instrument track to configure the sound."));
+            return;
+        }
         if (target == nullptr)
             target = tm->addTrack(tr("Instrument"), TrackType::Instrument);
 
@@ -1434,7 +1519,7 @@ PreferencesComponent::GeneralTab::GeneralTab(AudioEngine& engine)
     };
     addAndMakeVisible(btnConfigureDefaultInst);
 
-    lblDefaultInstTip.setFont(CubaseTheme::getFont(11.0f, false));
+    lblDefaultInstTip.setFont(CubaseTheme::getFont(12.5f));
     lblDefaultInstTip.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     addAndMakeVisible(lblDefaultInstTip);
 
@@ -1543,10 +1628,11 @@ void PreferencesComponent::GeneralTab::updateText()
         ? juce::String::fromUTF8(u8"配置音源...")
         : juce::String("Configure..."));
     lblDefaultInstTip.setText(chinese
-        ? juce::String::fromUTF8(u8"“配置音源”会把所选插件加载到当前乐器轨上试听与调整，关闭插件窗口时保存音色。新建空白工程时所有乐器轨使用此音源。")
-        : juce::String("Configure... loads the plugin on the active instrument track so you can hear it; closing the plugin window saves its sound. New blank projects use it on every instrument track."),
+        ? juce::String::fromUTF8(u8"点击“配置音源”可在当前乐器轨上试听和调整插件。关闭插件窗口时会保存音色。\n新建空白工程时，所有乐器轨都会使用此音源。")
+        : juce::String("Use Configure to preview and adjust the plugin on the active instrument track. Close the plugin window to save its sound.\nAll instrument tracks in new blank projects use this instrument."),
         juce::dontSendNotification);
     rebuildDefaultInstrumentCombo();
+    resized();
     repaint();
 }
 
@@ -1563,29 +1649,32 @@ void PreferencesComponent::GeneralTab::paint(juce::Graphics& g)
 
 void PreferencesComponent::GeneralTab::resized()
 {
+    if (getLocalBounds().isEmpty())
+        return;
+
     auto area = getLocalBounds().reduced(20);
     area.removeFromTop(35);
     lblMidiPartOpenTitle.setBounds(area.removeFromTop(24));
     area.removeFromTop(6);
     midiPartOpenCombo.setBounds(area.removeFromTop(30).removeFromLeft(360));
-    area.removeFromTop(10);
-    lblTip.setBounds(area.removeFromTop(36));
+    area.removeFromTop(8);
+    lblTip.placeIn(area);
     area.removeFromTop(24);
     lblPausePlayheadTitle.setBounds(area.removeFromTop(24));
     area.removeFromTop(6);
     pausePlayheadCombo.setBounds(area.removeFromTop(30).removeFromLeft(std::min(360, area.getWidth())));
-    area.removeFromTop(10);
-    lblPausePlayheadTip.setBounds(area.removeFromTop(36));
+    area.removeFromTop(8);
+    lblPausePlayheadTip.placeIn(area);
     area.removeFromTop(24);
 
     lblDefaultInstTitle.setBounds(area.removeFromTop(24));
     area.removeFromTop(6);
     auto instRow = area.removeFromTop(30);
-    btnConfigureDefaultInst.setBounds(instRow.removeFromRight(150));
-    instRow.removeFromRight(10);
-    defaultInstCombo.setBounds(instRow.removeFromLeft(std::min(340, instRow.getWidth())));
-    area.removeFromTop(10);
-    lblDefaultInstTip.setBounds(area.removeFromTop(36));
+    defaultInstCombo.setBounds(instRow.removeFromLeft(std::clamp(instRow.getWidth() - 160, 0, 360)));
+    instRow.removeFromLeft(10);
+    btnConfigureDefaultInst.setBounds(instRow.removeFromLeft(150));
+    area.removeFromTop(8);
+    lblDefaultInstTip.placeIn(area);
 }
 
 void PreferencesComponent::GeneralTab::themeChanged()
@@ -1611,6 +1700,7 @@ void PreferencesComponent::GeneralTab::themeChanged()
     lblDefaultInstTitle.setColour(juce::Label::textColourId, CubaseTheme::textPrimary());
     lblDefaultInstTip.setColour(juce::Label::textColourId, CubaseTheme::textSecondary());
     sendLookAndFeelChange();
+    resized();
     repaint();
 }
 
@@ -1626,7 +1716,15 @@ PreferencesWindow::PreferencesWindow(AudioEngine& engine)
     setUsingNativeTitleBar(true);
     setAlwaysOnTop(true); // Always on top as requested!
     setContentOwned(new PreferencesComponent(engine), true);
-    centreWithSize(720, 700);
+    const auto& displays = juce::Desktop::getInstance().getDisplays();
+    if (const auto* display = displays.getDisplayForPoint(juce::Desktop::getMousePosition()))
+    {
+        const auto workArea = display->userArea.reduced(12, 36);
+        setBounds(workArea.withSizeKeepingCentre(std::min(720, workArea.getWidth()),
+                                                 std::min(700, workArea.getHeight())));
+    }
+    else
+        centreWithSize(720, 700);
     setVisible(true);
 }
 

@@ -1,3 +1,4 @@
+#include "../core/AppPaths.h"
 #include "AudioEngine.h"
 #include "ChannelStripMath.h"
 #include "../core/PluginPersistence.h"
@@ -13,6 +14,9 @@ namespace Harmonizer
 AudioEngine::AudioEngine(MidiModel& model, bool openAudioDevice, juce::File pluginConfigDirectory)
     : midiModel(model), usesAudioDevice(openAudioDevice), vstManager(pluginConfigDirectory)
 {
+    activeNotes.reserve(256);
+    fallbackMidi.ensureSize(8192);
+    rebuildMeterRegions();
     pausePlayheadMode.store(GeneralSettings::getInstance().getPausePlayheadMode());
     metronomeEnabled.store(openAudioDevice
         && GeneralSettings::getInstance().getMetronomeEnabled());
@@ -22,7 +26,7 @@ AudioEngine::AudioEngine(MidiModel& model, bool openAudioDevice, juce::File plug
     midiModel.addListener(this);
     vstManager.addListener(this);
     // Initialise audio with 0 inputs, 2 outputs, restoring user's device/sampleRate/buffer settings
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
+    auto dir = AppPaths::dataDirectory();
     auto file = dir.getChildFile("audio_settings.xml");
     std::unique_ptr<juce::XmlElement> savedAudioXml;
     if (file.existsAsFile())
@@ -51,6 +55,7 @@ AudioEngine::~AudioEngine()
     deviceManager.removeAudioCallback(this);
     deviceManager.closeAudioDevice();
     {
+        const juce::ScopedLock index(runtimeIndexLock);
         const juce::ScopedLock sl(trackRuntimeLock);
         audioTrackRuntimes.clear();
     }
@@ -65,16 +70,19 @@ void AudioEngine::setTrackModel(TrackModel* tm)
     {
         tm->setFallbackTempoBpm(midiModel.getBpm());
         tm->addListener(this);
-        rebuildMeterRegions();
         syncTrackInstruments();
         syncAudioTracks();
     }
+    rebuildMeterRegions();
 }
 
 void AudioEngine::projectSettingsChanged()
 {
     if (auto* tm = trackModel.load())
+    {
         tm->setFallbackTempoBpm(midiModel.getBpm());
+        updateAudioCuePoints(*tm);
+    }
     rebuildMeterRegions();
 }
 
@@ -86,14 +94,15 @@ void AudioEngine::timeSignaturesChanged()
 void AudioEngine::rebuildMeterRegions()
 {
     auto regions = std::make_shared<std::vector<MeterRegion>>();
-    const int defaultNum = std::clamp(midiModel.getTimeSigNumerator(), 1, 32);
-    const int defaultDen = std::clamp(midiModel.getTimeSigDenominator(), 1, 32);
-    regions->push_back({ 0.0, 1.0e12, defaultNum, defaultDen });
-    if (auto* tm = trackModel.load())
+    const auto* tm = trackModel.load();
+    const int defaultNum = tm ? tm->getDefaultTimeSigNumerator() : midiModel.getTimeSigNumerator();
+    const int defaultDen = tm ? tm->getDefaultTimeSigDenominator() : midiModel.getTimeSigDenominator();
+    regions->push_back({ 0.0, 1.0e12, std::clamp(defaultNum, 1, 1024), std::clamp(defaultDen, 1, 1024) });
+    if (tm)
         if (const auto* meter = tm->getTimeSignatureTrack())
         {
             auto events = meter->getTimeSignatures();
-            std::sort(events.begin(), events.end(), [](const auto& a, const auto& b) {
+            std::stable_sort(events.begin(), events.end(), [](const auto& a, const auto& b) {
                 return a.startBeat < b.startBeat;
             });
             for (const auto& event : events)
@@ -101,8 +110,8 @@ void AudioEngine::rebuildMeterRegions()
                 if (!std::isfinite(event.startBeat) || event.startBeat < 0.0) continue;
                 regions->back().endBeat = event.startBeat;
                 regions->push_back({ event.startBeat, 1.0e12,
-                    std::clamp(event.numerator, 1, 32),
-                    std::clamp(event.denominator, 1, 32) });
+                    std::clamp(event.numerator, 1, 1024),
+                    std::clamp(event.denominator, 1, 1024) });
             }
         }
     const auto previous = meterRegions.load();
@@ -148,7 +157,7 @@ void AudioEngine::handleAsyncUpdate()
     if (trackModel.load() == nullptr)
         return;
     {
-        const juce::ScopedLock sl(trackRuntimeLock);
+        const juce::ScopedLock sl(runtimeIndexLock);
         for (auto& [id, runtime] : trackRuntimes)
             if (runtime != nullptr)
                 runtime->failedPluginIdentifier.clear();
@@ -156,15 +165,30 @@ void AudioEngine::handleAsyncUpdate()
     syncTrackInstruments();
 }
 
+void AudioEngine::captureTrackInstrument(Track& track)
+{
+    const auto id = track.getId();
+    if (track.getType() != TrackType::Instrument || !vstManager.hasLoadedPlugin(id)) return;
+    // An editor may close while its slot is being replaced. Never write the
+    // old plug-in's snapshot into the new assignment, or erase a usable patch.
+    if (track.getAssignedVstIdentifier().isNotEmpty()
+            ? track.getAssignedVstIdentifier() != vstManager.getLoadedPluginIdentifier(id)
+            : !track.getAssignedVstName().equalsIgnoreCase(vstManager.getLoadedPluginName(id)))
+        return;
+    const auto state = vstManager.getPluginState(id);
+    const auto description = vstManager.getLoadedPluginDescription(id);
+    if (!state.isEmpty()) track.setAssignedVstState(state);
+    if (description.isNotEmpty()) track.setAssignedVstDescription(description);
+}
+
 void AudioEngine::trackWillBeRemoved(Track& track)
 {
-    if (track.getType() == TrackType::Instrument && vstManager.hasLoadedPlugin(track.getId()))
-        track.setAssignedVstState(vstManager.getPluginState(track.getId()));
+    captureTrackInstrument(track);
 }
 
 void AudioEngine::trackWillBeDuplicated(Track& track)
 {
-    trackWillBeRemoved(track);
+    captureTrackInstrument(track);
 }
 
 void AudioEngine::projectWillReplace()
@@ -172,6 +196,7 @@ void AudioEngine::projectWillReplace()
     finishDefaultInstrumentConfiguration();
     stopAllActiveNotes();
     vstManager.unloadAllPlugins();
+    const juce::ScopedLock index(runtimeIndexLock);
     const juce::ScopedLock sl(trackRuntimeLock);
     trackRuntimes.clear();
     audioTrackRuntimes.clear();
@@ -181,11 +206,7 @@ void AudioEngine::capturePluginStatesToTracks()
 {
     if (auto* tm = trackModel.load())
         for (auto& track : tm->getTracks())
-            if (track->getType() == TrackType::Instrument && vstManager.hasLoadedPlugin(track->getId()))
-            {
-                track->setAssignedVstState(vstManager.getPluginState(track->getId()));
-                track->setAssignedVstDescription(vstManager.getLoadedPluginDescription(track->getId()));
-            }
+            captureTrackInstrument(*track);
     saveDefaultInstrumentConfiguration();
 }
 
@@ -194,7 +215,7 @@ bool AudioEngine::assignTrackInstrument(int trackId, const juce::PluginDescripti
 {
     auto* tm = trackModel.load();
     auto* track = tm != nullptr ? tm->getTrackById(trackId) : nullptr;
-    if (track == nullptr || track->getType() != TrackType::Instrument) return false;
+    if (track == nullptr || track->getType() != TrackType::Instrument || track->isLocked()) return false;
     if (!vstManager.loadPlugin(trackId, description, state)) return false;
     track->setAssignedVstName(description.name);
     track->setAssignedVstIdentifier(description.createIdentifierString());
@@ -207,7 +228,7 @@ bool AudioEngine::assignTrackInstrument(int trackId, const juce::PluginDescripti
 bool AudioEngine::retryTrackInstrument(int trackId)
 {
     {
-        const juce::ScopedLock sl(trackRuntimeLock);
+        const juce::ScopedLock sl(runtimeIndexLock);
         if (auto* runtime = findTrackRuntime(trackId)) runtime->failedPluginIdentifier.clear();
     }
     syncTrackInstruments();
@@ -216,7 +237,7 @@ bool AudioEngine::retryTrackInstrument(int trackId)
 
 juce::String AudioEngine::getTrackInstrumentError(int trackId)
 {
-    const juce::ScopedLock sl(trackRuntimeLock);
+    const juce::ScopedLock sl(runtimeIndexLock);
     if (auto* runtime = findTrackRuntime(trackId)) return runtime->pluginError;
     return {};
 }
@@ -240,7 +261,8 @@ void AudioEngine::saveDefaultInstrumentConfiguration()
     auto& settings = GeneralSettings::getInstance();
     settings.setDefaultVst(vstManager.getLoadedPluginName(id), vstManager.getLoadedPluginIdentifier(id),
                            vstManager.getLoadedPluginDescription(id));
-    settings.setDefaultVstState(vstManager.getPluginState(id));
+    const auto state = vstManager.getPluginState(id);
+    if (!state.isEmpty()) settings.setDefaultVstState(state);
 }
 
 void AudioEngine::finishDefaultInstrumentConfiguration()
@@ -252,14 +274,14 @@ void AudioEngine::finishDefaultInstrumentConfiguration()
 void AudioEngine::pluginEditorClosed(int trackId)
 {
     if (auto* tm = trackModel.load())
-        if (auto* track = tm->getTrackById(trackId); track && vstManager.hasLoadedPlugin(trackId))
-            track->setAssignedVstState(vstManager.getPluginState(trackId));
+        if (auto* track = tm->getTrackById(trackId))
+            captureTrackInstrument(*track);
     if (trackId == defaultConfigurationTrackId) finishDefaultInstrumentConfiguration();
 }
 
 void AudioEngine::setTrackVolume(int trackId, float volume)
 {
-    const juce::ScopedLock sl(trackRuntimeLock);
+    const juce::ScopedLock sl(runtimeIndexLock);
     if (auto* runtime = findTrackRuntime(trackId))
         runtime->volume = std::clamp(volume, 0.0f, 2.0f);
     if (auto it = audioTrackRuntimes.find(trackId); it != audioTrackRuntimes.end())
@@ -268,7 +290,7 @@ void AudioEngine::setTrackVolume(int trackId, float volume)
 
 void AudioEngine::setTrackPan(int trackId, float pan)
 {
-    const juce::ScopedLock sl(trackRuntimeLock);
+    const juce::ScopedLock sl(runtimeIndexLock);
     if (auto* runtime = findTrackRuntime(trackId))
         runtime->pan = std::clamp(pan, -1.0f, 1.0f);
     if (auto it = audioTrackRuntimes.find(trackId); it != audioTrackRuntimes.end())
@@ -306,25 +328,35 @@ void AudioEngine::syncTrackInstruments()
                                 !track->isMuted() && (!hasSolo || track->isSolo()) });
 
     {
-        const juce::ScopedLock sl(trackRuntimeLock);
-        for (auto it = trackRuntimes.begin(); it != trackRuntimes.end();)
-        {
-            const bool exists = std::any_of(desired.begin(), desired.end(), [&](const DesiredTrack& d) { return d.id == it->first; });
-            if (!exists) it = trackRuntimes.erase(it);
-            else ++it;
-        }
+        const juce::ScopedLock index(runtimeIndexLock);
+        decltype(trackRuntimes) prepared, retired;
         for (const auto& track : desired)
         {
-            auto& runtime = trackRuntimes[track.id];
+            auto* runtime = findTrackRuntime(track.id);
             if (runtime == nullptr)
             {
-                runtime = std::make_unique<TrackRuntime>();
-                runtime->activeNotes.reserve(256);
-                runtime->synth.prepare(currentSampleRate.load(), currentBlockSize.load());
+                auto fresh = std::make_unique<TrackRuntime>();
+                fresh->activeNotes.reserve(256);
+                fresh->midi.ensureSize(8192);
+                fresh->synth.prepare(currentSampleRate.load(), currentBlockSize.load());
+                runtime = fresh.get();
+                prepared.emplace(track.id, std::move(fresh));
             }
             runtime->volume = track.volume;
             runtime->pan = track.pan;
             runtime->playable = track.playable;
+        }
+        if (!prepared.empty() || trackRuntimes.size() != desired.size())
+        {
+            std::vector<int> removed;
+            for (const auto& [id, runtime] : trackRuntimes)
+                if (std::none_of(desired.begin(), desired.end(), [id](const auto& d) { return d.id == id; }))
+                    removed.push_back(id);
+            // Allocate voices before publishing them and destroy old ones
+            // after releasing the render lock. Only transfer map nodes here.
+            const juce::ScopedLock render(trackRuntimeLock);
+            for (int id : removed) retired.insert(trackRuntimes.extract(id));
+            trackRuntimes.merge(prepared);
         }
     }
 
@@ -352,7 +384,7 @@ void AudioEngine::syncTrackInstruments()
                 const juce::String key = pluginIdentifier.isNotEmpty() ? pluginIdentifier : pluginName;
                 juce::String failedKey;
                 {
-                    const juce::ScopedLock sl(trackRuntimeLock);
+                    const juce::ScopedLock sl(runtimeIndexLock);
                     if (auto* runtime = findTrackRuntime(track.id))
                         failedKey = runtime->failedPluginIdentifier;
                 }
@@ -372,7 +404,7 @@ void AudioEngine::syncTrackInstruments()
                         else error = vstManager.getLastLoadError();
                     }
                     else error = tr("Instrument not found. Scan or import its VST3 file, then retry. Saved sound is preserved.");
-                    const juce::ScopedLock sl(trackRuntimeLock);
+                    const juce::ScopedLock sl(runtimeIndexLock);
                     if (auto* runtime = findTrackRuntime(track.id))
                     {
                         runtime->failedPluginIdentifier = loaded ? juce::String() : key;
@@ -383,16 +415,17 @@ void AudioEngine::syncTrackInstruments()
         }
         if (!loaded && vstManager.hasLoadedPlugin(track.id))
             vstManager.unloadPlugin(track.id);
-        const juce::ScopedLock sl(trackRuntimeLock);
+        const juce::ScopedLock sl(runtimeIndexLock);
         if (auto* runtime = findTrackRuntime(track.id))
         {
             if (runtime->useVst != loaded)
             {
+                const juce::ScopedLock render(trackRuntimeLock);
                 runtime->synth.allNotesOff();
                 runtime->midi.clear();
                 runtime->activeNotes.clear();
+                runtime->useVst = loaded;
             }
-            runtime->useVst = loaded;
             if (loaded || pluginName.isEmpty())
             {
                 runtime->failedPluginIdentifier.clear();
@@ -400,6 +433,22 @@ void AudioEngine::syncTrackInstruments()
             }
         }
     }
+}
+
+double AudioEngine::getAudioCueSeconds(const AudioClip& clip, const TrackModel& tm) const
+{
+    const double loopStart = midiModel.getLoopStart();
+    if (midiModel.isLoopEnabled() && loopStart > clip.startBeat && loopStart < clip.startBeat + clip.lengthBeats)
+        return clip.sourceOffsetSeconds + tm.getSecondsBetweenBeats(clip.startBeat, loopStart, midiModel.getBpm());
+    return clip.sourceOffsetSeconds;
+}
+
+void AudioEngine::updateAudioCuePoints(const TrackModel& tm)
+{
+    const juce::ScopedLock sl(runtimeIndexLock);
+    for (auto& [id, runtime] : audioTrackRuntimes)
+        for (auto& clip : runtime->clips)
+            clip->source->setCueSeconds(getAudioCueSeconds(clip->clip, tm));
 }
 
 void AudioEngine::syncAudioTracks()
@@ -414,7 +463,34 @@ void AudioEngine::syncAudioTracks()
     using ClipKey = std::tuple<int, int64_t, std::string>;
     std::set<ClipKey> existing;
     {
-        const juce::ScopedLock sl(trackRuntimeLock);
+        const juce::ScopedLock sl(runtimeIndexLock);
+        size_t count = 0;
+        bool unchanged = true;
+        for (const auto& track : tm->getTracks())
+        {
+            if (track->getType() != TrackType::Audio) continue;
+            ++count;
+            const auto it = audioTrackRuntimes.find(track->getId());
+            if (it == audioTrackRuntimes.end()) { unchanged = false; continue; }
+            auto& rt = *it->second;
+            rt.volume = track->getVolume();
+            rt.pan = track->getPan();
+            rt.playable = !track->isMuted() && (!hasSolo || track->isSolo());
+            const auto& clips = track->getAudioClips();
+            if (!std::equal(clips.begin(), clips.end(), rt.clips.begin(), rt.clips.end(),
+                [](const AudioClip& a, const auto& player) {
+                    const auto& b = player->clip;
+                    return a.id == b.id && a.sourcePath == b.sourcePath && a.isMuted == b.isMuted
+                        && a.startBeat == b.startBeat && a.lengthBeats == b.lengthBeats
+                        && a.sourceOffsetSeconds == b.sourceOffsetSeconds && a.durationSeconds == b.durationSeconds;
+                }))
+                unchanged = false;
+        }
+        if (unchanged && count == audioTrackRuntimes.size())
+        {
+            updateAudioCuePoints(*tm);
+            return;
+        }
         for (const auto& [trackId, runtime] : audioTrackRuntimes)
             for (const auto& clip : runtime->clips)
                 existing.emplace(trackId, clip->clip.id, clip->clip.sourcePath.toStdString());
@@ -436,9 +512,10 @@ void AudioEngine::syncAudioTracks()
             if (reader == nullptr) continue; // Missing media remains visible in the project.
             auto clipRuntime = std::make_unique<AudioClipRuntime>();
             const double sourceRate = reader->sampleRate;
-            clipRuntime->source = std::make_unique<juce::AudioFormatReaderSource>(reader.release(), true);
-            clipRuntime->transport.setSource(clipRuntime->source.get(), 32768,
-                                             &audioReadAheadThread, sourceRate, 2);
+            clipRuntime->source = std::make_unique<AudioClipReader>(std::move(reader), audioReadAheadThread,
+                                                                   clip.sourceOffsetSeconds,
+                                                                   getAudioCueSeconds(clip, *tm));
+            clipRuntime->transport.setSource(clipRuntime->source.get(), 0, nullptr, sourceRate, 2);
             clipRuntime->transport.prepareToPlay(currentBlockSize.load(), currentSampleRate.load());
             clipRuntime->prepared = true;
             clipRuntime->clip = clip;
@@ -448,6 +525,7 @@ void AudioEngine::syncAudioTracks()
 
     std::map<int, std::unique_ptr<AudioTrackRuntime>> updated;
     {
+        const juce::ScopedLock index(runtimeIndexLock);
         const juce::ScopedLock sl(trackRuntimeLock);
         for (const auto& track : tm->getTracks())
         {
@@ -477,6 +555,7 @@ void AudioEngine::syncAudioTracks()
                         }
                 if (clipRuntime == nullptr) continue;
                 clipRuntime->clip = clip;
+                clipRuntime->source->setCueSeconds(getAudioCueSeconds(clip, *tm));
                 runtime->clips.push_back(std::move(clipRuntime));
             }
             updated[track->getId()] = std::move(runtime);
@@ -487,7 +566,7 @@ void AudioEngine::syncAudioTracks()
 
 void AudioEngine::saveAudioSettings()
 {
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
+    auto dir = AppPaths::dataDirectory();
     dir.createDirectory();
     auto file = dir.getChildFile("audio_settings.xml");
     if (auto xml = deviceManager.createStateXml())
@@ -541,12 +620,17 @@ void AudioEngine::stop()
 
 void AudioEngine::setPlayheadBeat(double newBeat)
 {
-    stopAllActiveNotes();
     const double beat = std::isfinite(newBeat) ? std::max(0.0, newBeat) : 0.0;
-    playheadBeat.store(beat);
-    metronomeResetSerial.fetch_add(1);
-    if (playing.load()) playbackStartBeat.store(beat);
-    playheadListeners.call([this](PlayheadListener& l) { l.playheadMoved(playheadBeat.load()); });
+    {
+        // A render must not start at the old beat between clearing the voices
+        // and publishing the seek, then overwrite the new position on return.
+        const juce::ScopedLock render(trackRuntimeLock);
+        stopAllActiveNotes();
+        playheadBeat.store(beat);
+        metronomeResetSerial.fetch_add(1);
+        if (playing.load()) playbackStartBeat.store(beat);
+    }
+    playheadListeners.call([beat](PlayheadListener& l) { l.playheadMoved(beat); });
 }
 
 void AudioEngine::previewNoteOn(int midiPitch, float velocity, bool liveVelocity)
@@ -716,7 +800,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const*,
         tempProcessBuffer.setSize(numOutputChannels, numSamples, false, true, true);
 
     juce::AudioBuffer<float> tempBuffer(tempProcessBuffer.getArrayOfWritePointers(), numOutputChannels, numSamples);
-    juce::MidiBuffer fallbackMidi;
+    fallbackMidi.clear();
     const juce::CriticalSection::ScopedTryLockType runtimeLock(trackRuntimeLock);
     if (!runtimeLock.isLocked())
         return;
@@ -724,9 +808,8 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const*,
     for (auto& [trackId, runtime] : trackRuntimes)
         runtime->midi.clear();
     const bool isPlayingBlock = playing.load();
-    const double blockStartBeat = playheadBeat.load();
     if (isPlayingBlock)
-        processSequencerBlock(numSamples, fallbackMidi);
+        processSequencerBlock(numSamples, fallbackMidi, outputChannelData, numOutputChannels, tempBuffer);
 
     if (trackModel.load() == nullptr)
     {
@@ -742,12 +825,9 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const*,
             {
                 const float gain = volume * (ch == 0 ? panGains.left
                                                      : ch == 1 ? panGains.right : 1.0f);
-                juce::FloatVectorOperations::copy(outputChannelData[ch], tempBuffer.getReadPointer(ch), numSamples);
-                juce::FloatVectorOperations::multiply(outputChannelData[ch], gain, numSamples);
+                juce::FloatVectorOperations::addWithMultiply(outputChannelData[ch],
+                    tempBuffer.getReadPointer(ch), gain, numSamples);
             }
-        if (isPlayingBlock && metronomeEnabled.load())
-            mixMetronome(outputChannelData, numOutputChannels, numSamples,
-                         blockStartBeat, midiModel.getBpm());
         return;
     }
 
@@ -779,42 +859,6 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const*,
                     tempBuffer.getReadPointer(ch), gain, numSamples);
             }
     }
-    if (isPlayingBlock)
-    {
-        auto* tm = trackModel.load();
-        const double bpm = tm != nullptr ? tm->getTempoAtBeat(blockStartBeat, midiModel.getBpm())
-                                         : midiModel.getBpm();
-        const double samplesPerBeat = currentSampleRate.load() * 60.0 / std::max(20.0, bpm);
-        const double loopStart = midiModel.getLoopStart();
-        const double loopEnd = midiModel.getLoopEnd();
-        const bool wraps = midiModel.isLoopEnabled() && loopEnd > loopStart
-            && blockStartBeat < loopEnd
-            && blockStartBeat + numSamples / samplesPerBeat > loopEnd;
-        if (wraps)
-        {
-            const int beforeLoop = std::clamp((int)std::ceil((loopEnd - blockStartBeat) * samplesPerBeat),
-                                               0, numSamples);
-            if (beforeLoop > 0)
-                mixAudioTracks(outputChannelData, numOutputChannels, beforeLoop, blockStartBeat, tempBuffer);
-            if (beforeLoop < numSamples)
-                mixAudioTracks(outputChannelData, numOutputChannels, numSamples - beforeLoop,
-                               loopStart, tempBuffer, beforeLoop);
-            if (metronomeEnabled.load())
-            {
-                if (beforeLoop > 0)
-                    mixMetronome(outputChannelData, numOutputChannels, beforeLoop, blockStartBeat, bpm);
-                if (beforeLoop < numSamples)
-                    mixMetronome(outputChannelData, numOutputChannels, numSamples - beforeLoop,
-                                 loopStart, bpm, beforeLoop);
-            }
-        }
-        else
-        {
-            mixAudioTracks(outputChannelData, numOutputChannels, numSamples, blockStartBeat, tempBuffer);
-            if (metronomeEnabled.load())
-                mixMetronome(outputChannelData, numOutputChannels, numSamples, blockStartBeat, bpm);
-        }
-    }
 }
 
 void AudioEngine::applyVelocityPreviewGain(juce::AudioBuffer<float>& buffer, int trackId)
@@ -837,7 +881,7 @@ void AudioEngine::applyVelocityPreviewGain(juce::AudioBuffer<float>& buffer, int
 }
 
 void AudioEngine::mixMetronome(float* const* outputs, int channels, int samples,
-                               double startBeat, double bpm, int outputOffset)
+                               double startBeat, const TempoSegment& tempo, int outputOffset)
 {
     const auto reset = metronomeResetSerial.load();
     if (renderedMetronomeResetSerial != reset)
@@ -848,18 +892,20 @@ void AudioEngine::mixMetronome(float* const* outputs, int channels, int samples,
         metronomeClickSamplesLeft = 0;
     }
     const double sampleRate = std::max(8000.0, currentSampleRate.load());
-    const double beatStep = std::max(20.0, bpm) / (60.0 * sampleRate);
+    double beatStep = tempo.beatsForSeconds(1.0 / sampleRate);
+    const double stepRatio = std::exp(tempo.slope / (60.0 * sampleRate));
+    double nextBeat = startBeat;
     const auto regions = meterRegions.load();
-    const MeterRegion fallback { 0.0, 1.0e12,
-        std::clamp(midiModel.getTimeSigNumerator(), 1, 32),
-        std::clamp(midiModel.getTimeSigDenominator(), 1, 32) };
+    const MeterRegion fallback {}; // The message thread publishes the actual defaults.
     const float masterVolume = outputVolume.load();
     size_t regionIndex = 0;
     const auto sound = metronomeSound.load();
     constexpr double twoPi = juce::MathConstants<double>::twoPi;
     for (int i = 0; i < samples; ++i)
     {
-        const double beat = startBeat + i * beatStep;
+        const double beat = nextBeat;
+        nextBeat += beatStep;
+        beatStep *= stepRatio;
         if (beat + 0.00001 < lastMetronomeRenderedBeat)
             lastMetronomeTickBeat = -1.0;
         lastMetronomeRenderedBeat = beat;
@@ -909,13 +955,10 @@ void AudioEngine::mixMetronome(float* const* outputs, int channels, int samples,
 
 void AudioEngine::mixAudioTracks(float* const* outputs, int channels, int samples,
                                  double blockStartBeat, juce::AudioBuffer<float>& tempBuffer,
-                                 int outputOffset)
+                                 int outputOffset, double blockEndBeat, const TempoSegment& tempo)
 {
     auto* tm = trackModel.load();
     if (tm == nullptr) return;
-    const double bpm = std::max(20.0, tm->getTempoAtBeat(blockStartBeat, midiModel.getBpm()));
-    const double samplesPerBeat = currentSampleRate.load() * 60.0 / bpm;
-    const double blockEndBeat = blockStartBeat + samples / samplesPerBeat;
     const float masterVolume = outputVolume.load();
     const float masterPan = outputPan.load();
     for (auto& [trackId, runtime] : audioTrackRuntimes)
@@ -927,7 +970,8 @@ void AudioEngine::mixAudioTracks(float* const* outputs, int channels, int sample
             if (clip.isMuted || !clipRuntime->prepared || clip.startBeat >= blockEndBeat
                 || clip.startBeat + clip.lengthBeats <= blockStartBeat)
                 continue;
-            const int offset = std::clamp((int)std::ceil((clip.startBeat - blockStartBeat) * samplesPerBeat), 0, samples);
+            const int offset = (int)std::clamp(std::ceil(tempo.secondsForBeats(
+                std::max(0.0, clip.startBeat - blockStartBeat)) * currentSampleRate.load()), 0.0, (double)samples);
             const double expectedSeconds = tm->getSecondsBetweenBeats(clip.startBeat,
                                                                         blockStartBeat, midiModel.getBpm());
             if (expectedSeconds >= clip.durationSeconds) continue;
@@ -936,13 +980,17 @@ void AudioEngine::mixAudioTracks(float* const* outputs, int channels, int sample
                                                0.0, (double)(samples - offset));
             if (count <= 0) continue;
             const double sourcePosition = clip.sourceOffsetSeconds + expectedSeconds;
-            if (!clipRuntime->transport.isPlaying()
-                || std::abs(clipRuntime->transport.getCurrentPosition() - sourcePosition) > 0.05)
+            // Compare the timeline we actually consumed, not the resampler's
+            // read-ahead cursor. Even a loop shorter than a block needs a seek.
+            if (clipRuntime->nextBeat != blockStartBeat || !clipRuntime->transport.isPlaying()
+                || std::abs(clipRuntime->nextSourceSeconds - sourcePosition) * currentSampleRate.load() > 2.0)
                 clipRuntime->transport.setPosition(sourcePosition);
             if (!clipRuntime->transport.isPlaying()) clipRuntime->transport.start();
             tempBuffer.clear();
             juce::AudioSourceChannelInfo info(&tempBuffer, offset, count);
             clipRuntime->transport.getNextAudioBlock(info);
+            clipRuntime->nextBeat = blockEndBeat;
+            clipRuntime->nextSourceSeconds = sourcePosition + count / currentSampleRate.load();
             const float pan = std::clamp(runtime->pan + masterPan, -1.0f, 1.0f);
             const float volume = runtime->volume * masterVolume;
             const auto panGains = equalPowerPanGains(pan);
@@ -958,210 +1006,96 @@ void AudioEngine::mixAudioTracks(float* const* outputs, int channels, int sample
     }
 }
 
-void AudioEngine::processSequencerBlock(int numSamples, juce::MidiBuffer& outMidi)
+void AudioEngine::processSequencerBlock(int numSamples, juce::MidiBuffer& outMidi,
+                                        float* const* outputs, int channels, juce::AudioBuffer<float>& scratch)
 {
     const juce::ScopedLock sl(playbackLock);
-
-    double startBeat = playheadBeat.load();
     auto* tm = trackModel.load();
-    double bpm = (tm != nullptr) ? tm->getTempoAtBeat(startBeat, midiModel.getBpm()) : midiModel.getBpm();
-    double samplesPerBeat = (currentSampleRate.load() * 60.0) / std::max(20.0, bpm);
-    double beatsInBlock = numSamples / samplesPerBeat;
-    double endBeat = startBeat + beatsInBlock;
+    const auto trackNotes = tm != nullptr ? tm->getPlaybackSnapshot() : nullptr;
+    const auto modelNotes = tm == nullptr ? midiModel.getNotesSnapshot() : nullptr;
+    const double rate = currentSampleRate.load();
+    const double fallback = midiModel.getBpm();
+    const double loopStart = midiModel.getLoopStart();
+    const double loopEnd = midiModel.getLoopEnd();
+    // A sub-sample loop cannot be rendered. Avoid an unbounded number of wraps.
+    const bool loop = midiModel.isLoopEnabled() && (loopEnd - loopStart) * rate * 60.0 >= 400.0;
+    double start = playheadBeat.load();
+    const bool reposition = loop && start >= loopEnd;
+    if (reposition) start = loopStart + std::fmod(start - loopStart, loopEnd - loopStart);
 
-    double loopStart = midiModel.getLoopStart();
-    double loopEnd = midiModel.getLoopEnd();
-    bool loop = midiModel.isLoopEnabled() && (loopEnd > loopStart);
-    const bool wrapsLoop = loop && endBeat >= loopEnd;
-    const double preWrapEndBeat = wrapsLoop ? std::max(startBeat, loopEnd) : endBeat;
-
-    // Each track keeps its own active notes so overlapping pitches on different
-    // instruments cannot stop one another.
-    if (tm != nullptr)
+    // Split on real tempo/loop boundaries. Keep fractional sample positions until
+    // emitting an event so a non-integral loop cannot accumulate rounding drift.
+    constexpr double epsilon = 1.0e-10;
+    double frame = 0.0;
+    while (frame < numSamples - 1.0e-7)
     {
-        for (auto& [trackId, runtime] : trackRuntimes)
-            for (auto it = runtime->activeNotes.begin(); it != runtime->activeNotes.end();)
-            {
-                int offSampleOffset = 0;
-                bool hasEnded = false;
-                if (wrapsLoop)
-                {
-                    hasEnded = true;
-                    const double cutBeat = std::min(it->endBeat, loopEnd);
-                    offSampleOffset = (int)std::clamp((cutBeat - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
-                }
-                else if (it->endBeat >= startBeat && it->endBeat < endBeat)
-                {
-                    hasEnded = true;
-                    offSampleOffset = (int)std::clamp((it->endBeat - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
-                }
-                else if (startBeat >= it->endBeat || (loop && startBeat < loopStart + 0.1 && it->endBeat > loopStart))
-                    hasEnded = true;
+        const auto tempo = tm ? tm->getTempoSegment(start, fallback) : TempoSegment { fallback };
+        const double boundary = loop ? std::min(tempo.endBeat, loopEnd) : tempo.endBeat;
+        const double toBoundary = tempo.secondsForBeats(boundary - start) * rate;
+        const bool reachesBoundary = toBoundary <= numSamples - frame + 1.0e-7;
+        const bool wraps = reachesBoundary && loop && boundary == loopEnd;
+        const double nextFrame = reachesBoundary ? std::min((double)numSamples, frame + toBoundary) : numSamples;
+        const double end = reachesBoundary ? boundary : start + tempo.beatsForSeconds((nextFrame - frame) / rate);
+        const auto sampleAt = [&](double beat) {
+            const auto offset = frame + tempo.secondsForBeats(std::clamp(beat, start, end) - start) * rate;
+            return (int)std::clamp(std::floor(offset + 1.0e-7), 0.0, (double)numSamples - 1.0);
+        };
 
-                if (hasEnded)
-                {
-                    runtime->midi.addEvent(juce::MidiMessage::noteOff(1, it->pitch), offSampleOffset);
-                    it = runtime->activeNotes.erase(it);
-                }
-                else ++it;
-            }
-    }
-    else for (auto it = activeNotes.begin(); it != activeNotes.end();)
-    {
-        bool hasEnded = false;
-        int offSampleOffset = 0;
+        auto release = [&](std::vector<ActiveNote>& notes, juce::MidiBuffer& midi, bool reset) {
+            std::erase_if(notes, [&](const ActiveNote& n) {
+                if (!reset && !wraps && n.endBeat >= end - epsilon) return false;
+                midi.addEvent(juce::MidiMessage::noteOff(n.channel, n.pitch), reset ? 0 : sampleAt(n.endBeat));
+                return true;
+            });
+        };
+        auto flush = [&](bool reset) {
+            if (tm != nullptr)
+                for (auto& [id, rt] : trackRuntimes) release(rt->activeNotes, rt->midi, reset);
+            else release(activeNotes, outMidi, reset);
+        };
+        if (reposition && frame == 0.0) flush(true);
 
-        if (wrapsLoop)
-        {
-            hasEnded = true;
-            const double cutBeat = std::min(it->endBeat, loopEnd);
-            offSampleOffset = (int)std::clamp((cutBeat - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
-        }
-        else if (it->endBeat >= startBeat && it->endBeat < endBeat)
-        {
-            hasEnded = true;
-            offSampleOffset = (int)std::clamp((it->endBeat - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
-        }
-        else if (startBeat >= it->endBeat)
-        {
-            hasEnded = true;
-            offSampleOffset = 0;
-        }
-        else if (loop && startBeat < loopStart + 0.1 && it->endBeat > loopStart)
-        {
-            hasEnded = true;
-            offSampleOffset = 0;
-        }
-
-        if (hasEnded)
-        {
-            outMidi.addEvent(juce::MidiMessage::noteOff(1, it->pitch), offSampleOffset);
-            it = activeNotes.erase(it);
-        }
+        auto trigger = [&](const auto& note, std::vector<ActiveNote>& active, juce::MidiBuffer& midi) {
+            const int channel = std::clamp(note.midiChannel, 1, 16);
+            const int onSample = sampleAt(note.startBeat);
+            // Retire an earlier gate before retriggering at the same sample. A
+            // stale future note-off must never truncate the new voice.
+            std::erase_if(active, [&](const ActiveNote& previous) {
+                if (previous.pitch != note.pitch || previous.channel != channel) return false;
+                midi.addEvent(juce::MidiMessage::noteOff(channel, note.pitch),
+                              std::min(onSample, sampleAt(previous.endBeat)));
+                return true;
+            });
+            const auto velocity = (juce::uint8)std::clamp(juce::roundToInt(note.velocity * 127.0f), 1, 127);
+            midi.addEvent(juce::MidiMessage::noteOn(channel, note.pitch, velocity), onSample);
+            active.push_back({ note.pitch, note.startBeat + note.lengthBeats, channel });
+        };
+        auto scan = [&](const auto& snapshot, auto&& visit) {
+            if (!snapshot) return;
+            auto it = std::lower_bound(snapshot->begin(), snapshot->end(), start - epsilon,
+                [](const auto& note, double pos) { return note.startBeat < pos; });
+            for (; it != snapshot->end() && it->startBeat < end - epsilon; ++it)
+                if (!it->isMuted) visit(*it);
+        };
+        if (tm != nullptr)
+            scan(trackNotes, [&](const PlaybackNoteEvent& n) {
+                if (auto* rt = findTrackRuntime(n.trackId)) trigger(n, rt->activeNotes, rt->midi);
+            });
         else
-        {
-            ++it;
-        }
+            scan(modelNotes, [&](const NoteEvent& n) { trigger(n, activeNotes, outMidi); });
+        flush(false); // Includes notes that both started and ended in this slice.
+
+        const int offset = (int)std::ceil(frame - 1.0e-7);
+        const int count = (int)std::ceil(nextFrame - 1.0e-7) - offset;
+        if (count > 0 && !audioTrackRuntimes.empty())
+            mixAudioTracks(outputs, channels, count, start, scratch, offset, end, tempo);
+        if (count > 0 && metronomeEnabled.load())
+            mixMetronome(outputs, channels, count, start, tempo, offset);
+
+        start = wraps ? loopStart : end;
+        frame = nextFrame;
     }
-
-    // 2. Trigger notes that start in this time slice (Multi-track playback from TrackModel or fallback to MidiModel)
-    if (tm != nullptr)
-    {
-        if (auto snapshot = tm->getPlaybackSnapshot())
-        {
-            for (const auto& n : *snapshot)
-            {
-                if (n.isMuted)
-                    continue;
-                auto* runtime = findTrackRuntime(n.trackId);
-                if (runtime == nullptr)
-                    continue;
-
-                bool startsHere = false;
-                double noteStart = n.startBeat;
-                int sampleOffset = 0;
-
-                if (noteStart >= startBeat && noteStart < preWrapEndBeat)
-                {
-                    startsHere = true;
-                    sampleOffset = (int)std::clamp((noteStart - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
-                }
-                else if (wrapsLoop)
-                {
-                    double wrappedEnd = loopStart + (endBeat - loopEnd);
-                    if (noteStart >= loopStart && noteStart < wrappedEnd)
-                    {
-                        startsHere = true;
-                        double wrapDist = (loopEnd - startBeat) + (noteStart - loopStart);
-                        sampleOffset = (int)std::clamp(wrapDist * samplesPerBeat, 0.0, (double)(numSamples - 1));
-                    }
-                }
-
-                if (startsHere)
-                {
-                    // If the same pitch is already active, send an immediate noteOff before noteOn to prevent voice hanging
-                    for (auto it = runtime->activeNotes.begin(); it != runtime->activeNotes.end();)
-                    {
-                        if (it->pitch == n.pitch)
-                        {
-                            runtime->midi.addEvent(juce::MidiMessage::noteOff(1, it->pitch), std::max(0, sampleOffset - 1));
-                            it = runtime->activeNotes.erase(it);
-                        }
-                        else
-                        {
-                            ++it;
-                        }
-                    }
-
-                    juce::uint8 vel = (juce::uint8)std::clamp((int)(n.velocity * 127.0f), 1, 127);
-                    runtime->midi.addEvent(juce::MidiMessage::noteOn(1, n.pitch, vel), sampleOffset);
-                    runtime->activeNotes.push_back({ n.pitch, n.startBeat + n.lengthBeats });
-                }
-            }
-        }
-    }
-    else
-    {
-        if (auto snapshot = midiModel.getNotesSnapshot())
-        {
-            for (const auto& n : *snapshot)
-            {
-                if (n.isMuted)
-                    continue;
-
-                bool startsHere = false;
-                double noteStart = n.startBeat;
-                int sampleOffset = 0;
-
-                if (noteStart >= startBeat && noteStart < preWrapEndBeat)
-                {
-                    startsHere = true;
-                    sampleOffset = (int)std::clamp((noteStart - startBeat) * samplesPerBeat, 0.0, (double)(numSamples - 1));
-                }
-                else if (wrapsLoop)
-                {
-                    double wrappedEnd = loopStart + (endBeat - loopEnd);
-                    if (noteStart >= loopStart && noteStart < wrappedEnd)
-                    {
-                        startsHere = true;
-                        double wrapDist = (loopEnd - startBeat) + (noteStart - loopStart);
-                        sampleOffset = (int)std::clamp(wrapDist * samplesPerBeat, 0.0, (double)(numSamples - 1));
-                    }
-                }
-
-                if (startsHere)
-                {
-                    for (auto it = activeNotes.begin(); it != activeNotes.end();)
-                    {
-                        if (it->pitch == n.pitch)
-                        {
-                            outMidi.addEvent(juce::MidiMessage::noteOff(1, it->pitch), std::max(0, sampleOffset - 1));
-                            it = activeNotes.erase(it);
-                        }
-                        else
-                        {
-                            ++it;
-                        }
-                    }
-
-                    juce::uint8 vel = (juce::uint8)std::clamp((int)(n.velocity * 127.0f), 1, 127);
-                    outMidi.addEvent(juce::MidiMessage::noteOn(1, n.pitch, vel), sampleOffset);
-                    activeNotes.push_back({ n.pitch, n.startBeat + n.lengthBeats });
-                }
-            }
-        }
-    }
-
-    // Advance playhead
-    if (loop && endBeat >= loopEnd)
-    {
-        double overflow = endBeat - loopEnd;
-        playheadBeat.store(loopStart + std::fmod(overflow, loopEnd - loopStart));
-    }
-    else
-    {
-        playheadBeat.store(endBeat);
-    }
+    playheadBeat.store(start);
 }
 
 void AudioEngine::stopAllActiveNotes()
@@ -1177,7 +1111,10 @@ void AudioEngine::stopAllActiveNotes()
     }
     for (auto& [trackId, runtime] : audioTrackRuntimes)
         for (auto& clip : runtime->clips)
-            clip->transport.stop();
+            // Rendering is gated by the engine. AudioTransportSource::stop()
+            // waits for another render, which cannot happen under this lock.
+            // Invalidate the cursor so playback always seeks on the next pull.
+            clip->nextBeat = -1.0;
     vstManager.allNotesOff();
     activeNotes.clear();
     activePreviewPitches.clear();

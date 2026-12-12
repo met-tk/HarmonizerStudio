@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AppPaths.h"
 #include <juce_core/juce_core.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <algorithm>
@@ -51,7 +52,7 @@ public:
     double pianoRollPixelsPerBeat = 40.0;
     float  pianoRollNoteHeight    = 16.0f;
     int    pianoRollScrollX = 0;
-    int    pianoRollScrollY = 0;
+    int    pianoRollScrollY = -1; // No saved viewport. Zero is an intentional top position.
 
     // Edit settings
     bool snapEnabled  = true;
@@ -348,7 +349,7 @@ public:
             pianoRollPixelsPerBeat = std::clamp(pianoRollPixelsPerBeat, 2.0, 500.0);
             pianoRollNoteHeight    = std::clamp(pianoRollNoteHeight, 5.0f, 48.0f);
             pianoRollScrollX       = std::max(0, pianoRollScrollX);
-            pianoRollScrollY       = std::max(0, pianoRollScrollY);
+            pianoRollScrollY       = std::max(-1, pianoRollScrollY);
         }
 
         if (auto* es = xml->getChildByName("EditSettings"))
@@ -426,7 +427,7 @@ public:
             if (auto* rh = ms->getChildByName("Reharmonization"))
             {
                 reharmonizationAlgorithm = std::clamp(
-                    rh->getIntAttribute("algorithm", reharmonizationAlgorithm), 0, 6);
+                    rh->getIntAttribute("algorithm", reharmonizationAlgorithm), 0, 8);
             }
             if (auto* mb = ms->getChildByName("ModeBorrowing"))
             {
@@ -484,8 +485,7 @@ public:
 
     static juce::File getAppDataDir()
     {
-        return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                          .getChildFile("HarmonizerStudio");
+        return AppPaths::dataDirectory();
     }
 
 private:

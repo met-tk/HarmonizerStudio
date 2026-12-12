@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(HarmonizerStudio VERSION 0.1.0 LANGUAGES C CXX)
+project(HarmonizerStudio VERSION 0.1.1 LANGUAGES C CXX)
+
+# Ship a self-contained executable without installing a global VC++ runtime.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,8 +22,21 @@ add_subdirectory(third_party/JUCE)
 
 juce_add_gui_app(HarmonizerStudio
     PRODUCT_NAME "Harmonizer Studio"
-    VERSION "0.1.0"
+    COMPANY_NAME "Harmonizer Studio"
+    BUNDLE_ID "studio.harmonizer.app"
+    VERSION "${PROJECT_VERSION}"
+    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/HarmonizerStudio.svg"
+    ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/HarmonizerStudio.svg"
 )
+
+if (TARGET HarmonizerStudio_rc_lib)
+    # JUCE's resource rule tracks the icon but also reads the version from Info.txt.
+    # Regenerate the Windows version resource when only the project version changes.
+    get_target_property(juce_code_dir HarmonizerStudio JUCE_GENERATED_SOURCES_DIRECTORY)
+    get_target_property(juce_info_file HarmonizerStudio JUCE_INFO_FILE)
+    add_custom_command(OUTPUT "${juce_code_dir}/HarmonizerStudio_resources.rc"
+        APPEND DEPENDS "${juce_info_file}")
+endif()
 
 target_sources(HarmonizerStudio PRIVATE
     src/main.cpp
@@ -30,6 +46,8 @@ target_sources(HarmonizerStudio PRIVATE
     src/core/ScaleDefinitions.cpp
     src/core/TrackModel.h
     src/core/TrackModel.cpp
+    src/core/TrackAnalysis.h
+    src/core/TrackAnalysis.cpp
     src/core/KeyCommandManager.h
     src/core/KeyCommandManager.cpp
     src/core/MidiModel.h
@@ -41,12 +59,16 @@ target_sources(HarmonizerStudio PRIVATE
     src/core/ProjectFile.h
     src/core/ProjectFile.cpp
     src/core/ProjectSelfTests.h
+    src/core/MidiRoundTripSelfTests.h
+    src/core/TimelineAnalysisSelfTests.h
     src/core/PluginPersistence.h
     src/core/Localization.h
     src/core/Localization.cpp
     src/core/ModalFunctionEngine.h
     src/core/ModalFunctionEngine.cpp
     src/core/AppStateManager.h
+    src/core/AppPaths.h
+    src/core/AppPathsSelfTests.h
     src/core/SectionLayout.h
     src/core/GeneralSettings.h
 
@@ -56,6 +78,7 @@ target_sources(HarmonizerStudio PRIVATE
     src/audio/VstHostManager.h
     src/audio/VstHostManager.cpp
     src/audio/VstSelfTests.h
+    src/audio/AudioClipReader.h
     src/audio/AudioEngine.h
     src/audio/AudioEngine.cpp
     src/audio/ChannelStripMath.h
@@ -103,6 +126,7 @@ target_sources(HarmonizerStudio PRIVATE
     src/ui/VelocityLaneComponent.cpp
     src/ui/GlobalTrackOverviewLane.h
     src/ui/GlobalTrackOverviewLane.cpp
+    src/ui/ArrangerHitTest.h
     src/ui/TrackArrangerComponent.h
     src/ui/TrackArrangerComponent.cpp
     src/ui/PianoRollComponent.h
@@ -127,6 +151,7 @@ target_include_directories(HarmonizerStudio PRIVATE
 )
 
 target_compile_definitions(HarmonizerStudio PRIVATE
+    JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}"
     JUCE_PLUGINHOST_VST3=1
     JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_WEB_BROWSER=0
@@ -151,6 +176,7 @@ endif()
 
 target_link_libraries(HarmonizerStudio PRIVATE
     juce::juce_core
+    juce::juce_cryptography
     juce::juce_events
     juce::juce_graphics
     juce::juce_data_structures

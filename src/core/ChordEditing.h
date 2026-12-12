@@ -10,7 +10,7 @@ enum class ChordShapeQuality {
     Major, Minor, Diminished, Augmented, Sus2, Sus4,
     Dominant7, Major7, Minor7, HalfDiminished7
 };
-enum class ChordShapeVoicing { Expand, Contract, Drop2 };
+enum class ChordShapeVoicing { Expand, Contract, Drop2, InvertUp, InvertDown };
 enum class ChordStackDirection {
     AddMajor, AddMinor, AddDominant, AddMode,
     RemoveMajor, RemoveMinor, RemoveDominant, RemoveMode

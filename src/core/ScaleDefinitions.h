@@ -42,6 +42,8 @@ struct KeyLayout
     juce::String scaleName;
     PitchClassInfo pitchClasses[12];
 
+    juce::String pitchLabel(int midiPitch) const;
+
     bool isInScale(int pitch) const
     {
         int pc = ((pitch % 12) + 12) % 12;
@@ -69,7 +71,8 @@ public:
     static KeyLayout computeLayout(int tonicPc, const juce::String& scaleName,
                                    const juce::String& tonicName = {});
     static juce::String getPreferredTonicName(int tonicPc, const juce::String& scaleName);
-    static void registerCustomScale(const juce::String& name, const std::vector<int>& intervals, const std::vector<juce::String>& degrees = {});
+    static bool replaceCustomScales(const std::vector<ScaleConfig>& definitions);
+    static bool registerCustomScale(const juce::String& name, const std::vector<int>& intervals, const std::vector<juce::String>& degrees = {});
 
     // Color calculation
     static juce::Colour getNoteColor(const KeyLayout& layout, int pitch, ColoringMode mode, bool isSelected = false,
@@ -81,6 +84,9 @@ public:
 
     // Pitch helpers
     static juce::String getPitchName(int pc);
+    // With a length output, read just the leading pitch of a chord symbol.
+    static int readPitchClass(const juce::String& name, int* prefixLength = nullptr);
+    static juce::String spellDegree(int pc, const juce::String& root, int degreeOffset);
     static bool isPhysicalWhite(int pc);
     static bool isPhysicalBlack(int pc);
 };

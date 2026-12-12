@@ -601,12 +601,24 @@ ChordEditPlan ChordEditing::changeVoicing(const MidiModel& model, const TrackMod
                 auto contracted = evenVoicing(group, false);
                 if (!contracted.empty()) after = std::move(contracted);
             }
-            else after[group.size() - 2] -= 12;
-            if (row.issue.isEmpty() && voicing == ChordShapeVoicing::Drop2)
+            else if (voicing == ChordShapeVoicing::Drop2)
             {
+                after[group.size() - 2] -= 12;
                 std::set<int> uniquePitches(after.begin(), after.end());
                 if (uniquePitches.size() != after.size())
                     reject(plan, row, u8"Drop-2 会产生重叠音高，请先调整排列。");
+            }
+            else if (voicing == ChordShapeVoicing::InvertUp)
+            {
+                int moved = after.front();
+                while (moved <= after.back()) moved += 12;
+                after.front() = moved;
+            }
+            else if (voicing == ChordShapeVoicing::InvertDown)
+            {
+                int moved = after.back();
+                while (moved >= after.front()) moved -= 12;
+                after.back() = moved;
             }
             for (size_t i = 0; i < after.size(); ++i)
                 if (after[i] < 0 || after[i] > 127)
@@ -824,9 +836,16 @@ ChordEditPlan ChordEditing::borrow(const MidiModel& model, const TrackModel& tra
         plan.error = juce::String::fromUTF8(u8"请选择有效的前调式和目标调式。");
         return plan;
     }
-    const double barLength = (double)model.getTimeSigNumerator() * 4.0
-        / (double)std::max(1, model.getTimeSigDenominator());
-    for (auto group : groupSelectedHarmonyNotes(selected, barLength))
+    // The style, degree and target are fixed for this call. Cache only the
+    // harmonic mapping, never event IDs, timing, expression or mute state.
+    using Source = std::tuple<int, juce::String, juce::String, std::vector<int>>;
+    struct Mapping
+    {
+        ChordEditPlan::Group description;
+        std::map<int, int> changedPitches;
+    };
+    std::map<Source, Mapping> reusable;
+    for (auto group : groupSelectedHarmonyNotes(selected, tracks))
     {
         ChordEditPlan::Group row;
         const size_t groupChangeStart = plan.changedNotes.size();
@@ -842,6 +861,37 @@ ChordEditPlan ChordEditing::borrow(const MidiModel& model, const TrackModel& tra
         const auto targetTonicName = style == ModeBorrowingStyle::SameTonic
             ? groupSourceTonicName
             : ScaleDefinitions::getPreferredTonicName(targetTonic, targetScale);
+        auto byPitch = [](const auto& a, const auto& b) {
+            return a.pitch < b.pitch || (a.pitch == b.pitch && a.id < b.id);
+        };
+        if (style == ModeBorrowingStyle::SameTonic)
+            std::sort(group.begin(), group.end(), byPitch);
+        Source key { groupSourceTonic, groupSourceScale, groupSourceTonicName, {} };
+        for (const auto& note : group) std::get<3>(key).push_back(note.pitch);
+        if (const auto found = reusable.find(key); found != reusable.end())
+        {
+            const auto& mapping = found->second;
+            const double beat = row.beat;
+            row = mapping.description;
+            row.beat = beat;
+            for (const auto& note : group)
+                if (const auto target = mapping.changedPitches.find(note.pitch);
+                    target != mapping.changedPitches.end())
+                {
+                    plan.changedNotes.push_back(note);
+                    plan.changedNotes.back().pitch = target->second;
+                }
+            plan.groups.push_back(std::move(row));
+            continue;
+        }
+        Mapping mapping;
+        auto moveVoice = [&](const NoteEvent& note, int pitch) {
+            if (note.pitch == pitch) return;
+            mapping.changedPitches[note.pitch] = pitch;
+            plan.changedNotes.push_back(note);
+            plan.changedNotes.back().pitch = pitch;
+            ++row.changedVoices;
+        };
         row.sourceMode = ChordClassifier::spellPitchClass(
             groupSourceTonic, groupSourceTonic, groupSourceScale,
             groupSourceTonicName)
@@ -879,9 +929,6 @@ ChordEditPlan ChordEditing::borrow(const MidiModel& model, const TrackModel& tra
                 {
                     const bool seventh = pcs.size() >= 4 && group.size() >= 4;
                     auto target = scaleChord(targetTonic, *targetMode, targetDegree, seventh);
-                    std::sort(group.begin(), group.end(), [](const auto& a, const auto& b) {
-                        return a.pitch < b.pitch || (a.pitch == b.pitch && a.id < b.id);
-                    });
                     // Identical MIDI pitches are one harmonic voice even if
                     // selected at different times. Map every event in that
                     // voice to the same destination and keep its own timing.
@@ -900,13 +947,7 @@ ChordEditPlan ChordEditing::borrow(const MidiModel& model, const TrackModel& tra
                             targetByPitch[voices[i].pitch] = assigned[i];
                         row.supported = true;
                         for (const auto& note : group)
-                            if (note.pitch != targetByPitch.at(note.pitch))
-                            {
-                                auto changed = note;
-                                changed.pitch = targetByPitch.at(note.pitch);
-                                plan.changedNotes.push_back(changed);
-                                ++row.changedVoices;
-                            }
+                            moveVoice(note, targetByPitch.at(note.pitch));
                     }
                 }
             }
@@ -963,13 +1004,7 @@ ChordEditPlan ChordEditing::borrow(const MidiModel& model, const TrackModel& tra
                                 row.supported = false;
                                 break;
                             }
-                            if (targetPitch != n.pitch)
-                            {
-                                auto changed = n;
-                                changed.pitch = targetPitch;
-                                plan.changedNotes.push_back(changed);
-                                ++row.changedVoices;
-                            }
+                            moveVoice(n, targetPitch);
                         }
                     }
                 }
@@ -987,7 +1022,12 @@ ChordEditPlan ChordEditing::borrow(const MidiModel& model, const TrackModel& tra
                 row.supported = false;
                 reject(plan, row, u8"借用后的音符无法可靠识别为和弦。");
             }
-            else row.target = recognized.fullName;
+            else
+            {
+                row.target = recognized.fullName;
+                mapping.description = row;
+                reusable.emplace(std::move(key), std::move(mapping));
+            }
         }
         plan.groups.push_back(std::move(row));
     }

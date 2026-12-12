@@ -36,6 +36,7 @@ public:
     bool keyPressed(const juce::KeyPress& key) override;
 
     // TrackModel Listener
+    void projectWillReplace() override;
     void tracksChanged() override;
     void clipNotesChanged() override { repaint(); }
     void markersChanged() override  { repaint(); }
@@ -43,13 +44,14 @@ public:
     void chordsChanged() override   { repaint(); }
     void timeSignaturesChanged() override { repaint(); }
     void tempoChanged() override    { updateScrollBar(); repaint(); }
-    void activeClipChanged() override { repaint(); }
+    void activeClipChanged() override { revealActiveTrack(); repaint(); }
 
     // MidiModel Listener
     void noteListChanged() override { repaint(); }
 
     // Batch operations on selected arranger events
     void copySelectedEvents();
+    bool canPasteEvents() const;
     void cutSelectedEvents();
     void pasteEvents(double targetBeat = -1.0);
     void deleteSelectedEvents();
@@ -72,6 +74,7 @@ public:
         pixelsPerBeat = std::clamp(ppb, 2.0f, 500.0f);
         scrollBeats   = std::max(0.0, scroll);
         trackHeight   = std::clamp(trkHeight, 26, 120);
+        revealActiveTrack();
         updateScrollBar();
         repaint();
     }
@@ -80,7 +83,7 @@ public:
     void importAudioForTrack(int trackId, double startBeat = -1.0);
     void changeListenerCallback(juce::ChangeBroadcaster*) override { repaint(); }
     void showTrackContextMenu(int trackId, juce::Point<int> screenPos);
-    void showLaneContextMenu(int trackId, double beatPos, juce::Point<int> screenPos);
+    void showLaneContextMenu(int trackId, double beatPos, juce::Point<int> screenPos, int rowY);
     void showColorPickerForCurrentSelection();
     void setLocatorsToSelectedEvents();
 
@@ -213,6 +216,7 @@ private:
 
     juce::ScrollBar horizontalScrollBar { false };
     void updateScrollBar();
+    void revealActiveTrack();
 
     juce::TextButton btnAddTrack { "+ Track" };
     juce::AudioFormatManager waveformFormats;

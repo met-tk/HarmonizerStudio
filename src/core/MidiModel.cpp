@@ -75,8 +75,9 @@ void MidiModel::resetToDefaults()
     currentScaleName = "Ionian (Natural Major)";
     loopStartBeat = 0.0;
     loopEndBeat = 16.0;
-    loopEnabled = true;
+    loopEnabled = false;
     notes.clear();
+    standaloneMidiEvents.clear();
     clipboardNotes.clear();
     nextId = 1000;
     triggerNoteListChanged();
@@ -95,6 +96,7 @@ void MidiModel::replaceProjectData(const MidiModel& loaded)
     loopEndBeat.store(loaded.loopEndBeat.load());
     loopEnabled.store(loaded.loopEnabled.load());
     notes = loaded.notes;
+    standaloneMidiEvents = loaded.standaloneMidiEvents;
     clipboardNotes.clear();
     nextId = loaded.nextId;
     triggerNoteListChanged();
@@ -144,11 +146,12 @@ void MidiModel::setScaleName(const juce::String& name)
     }
 }
 
-KeyLayout MidiModel::getEffectiveLayoutAtBeat(double beat, const TrackModel* trackModel) const
+KeyLayout MidiModel::getEffectiveLayoutAtBeat(double beat, const TrackModel* trackModel,
+                                               const Track* source) const
 {
     if (trackModel != nullptr)
     {
-        if (const auto* modeEv = trackModel->findEffectiveModeAtBeat(beat))
+        if (const auto* modeEv = trackModel->findEffectiveModeAtBeat(beat, source))
         {
             if (modeEv->scaleName.isNotEmpty())
             {
@@ -252,60 +255,43 @@ double MidiModel::getSnapBeatInterval() const
     return base;
 }
 
-double MidiModel::quantizeBeat(double beat) const
+double MidiModel::getSnapBeatIntervalAt(double beat, const TrackModel& timeline) const
 {
-    if (!snapEnabled)
-        return std::max(0.0, beat);
-
-    if (snapTriplet)
-    {
-        double factor = 1.0;
-        switch (snapDiv)
-        {
-            case SnapDivision::Bar:          factor = 3.0 / 8.0; break;
-            case SnapDivision::Half:         factor = 3.0 / 4.0; break;
-            case SnapDivision::Quarter:      factor = 1.5; break;
-            case SnapDivision::Eighth:       factor = 3.0; break;
-            case SnapDivision::Sixteenth:    factor = 6.0; break;
-            case SnapDivision::ThirtySecond: factor = 12.0; break;
-            case SnapDivision::SixtyFourth:  factor = 24.0; break;
-        }
-        return std::max(0.0, std::round(beat * factor) / factor);
-    }
-
-    double interval = getSnapBeatInterval();
-    if (interval <= 0.0001)
-        return beat;
-
-    return std::max(0.0, std::round(beat / interval) * interval);
+    return snapDiv == SnapDivision::Bar ? timeline.getBarAtBeat(std::max(0.0, beat)).lengthBeats
+                                        : getSnapBeatInterval();
 }
 
-double MidiModel::snapBeatToCellStart(double beat) const
+namespace
 {
-    if (!snapEnabled)
-        return std::max(0.0, beat);
-
-    if (snapTriplet)
+double snapPosition(const MidiModel& model, double beat, const TrackModel* timeline, bool nearest)
+{
+    beat = std::max(0.0, beat);
+    if (!model.isSnapEnabled()) return beat;
+    auto interval = model.getSnapBeatInterval();
+    double origin = 0.0, end = std::numeric_limits<double>::infinity();
+    if (timeline != nullptr)
     {
-        double factor = 1.0;
-        switch (snapDiv)
-        {
-            case SnapDivision::Bar:          factor = 3.0 / 8.0; break;
-            case SnapDivision::Half:         factor = 3.0 / 4.0; break;
-            case SnapDivision::Quarter:      factor = 1.5; break;
-            case SnapDivision::Eighth:       factor = 3.0; break;
-            case SnapDivision::Sixteenth:    factor = 6.0; break;
-            case SnapDivision::ThirtySecond: factor = 12.0; break;
-            case SnapDivision::SixtyFourth:  factor = 24.0; break;
-        }
-        return std::max(0.0, std::floor(beat * factor + 1e-5) / factor);
+        const auto bar = timeline->getBarAtBeat(beat);
+        origin = bar.startBeat;
+        end = bar.endBeat;
+        if (model.getSnapDivision() == SnapDivision::Bar) interval = bar.lengthBeats;
     }
+    if (interval <= 0.0001) return beat;
+    const auto cell = std::floor((beat - origin) / interval + 1.0e-8);
+    const auto left = std::clamp(origin + cell * interval, origin, end);
+    const auto right = std::min(end, left + interval);
+    return nearest && right - beat <= beat - left + 1.0e-9 ? right : left;
+}
+}
 
-    double interval = getSnapBeatInterval();
-    if (interval <= 0.0001)
-        return beat;
+double MidiModel::quantizeBeat(double beat, const TrackModel* timeline) const
+{
+    return snapPosition(*this, beat, timeline, true);
+}
 
-    return std::max(0.0, std::floor(beat / interval + 1e-5) * interval);
+double MidiModel::snapBeatToCellStart(double beat, const TrackModel* timeline) const
+{
+    return snapPosition(*this, beat, timeline, false);
 }
 
 //==============================================================================
@@ -548,6 +534,7 @@ void MidiModel::copySelectedNotes()
 
 void MidiModel::pasteNotes(double targetBeat, juce::UndoManager* um, double clipStart, double clipEnd, TrackModel* tm)
 {
+    if (tm != nullptr && !tm->canEditActiveClip()) return;
     if (clipboardNotes.empty())
         return;
 
@@ -556,8 +543,6 @@ void MidiModel::pasteNotes(double targetBeat, juce::UndoManager* um, double clip
         minBeat = std::min(minBeat, n.startBeat);
 
     double beatOffset = targetBeat - minBeat;
-
-    deselectAll();
 
     std::vector<NoteEvent> toAdd;
     for (auto n : clipboardNotes)
@@ -583,6 +568,7 @@ void MidiModel::pasteNotes(double targetBeat, juce::UndoManager* um, double clip
 
     if (toAdd.empty())
         return;
+    deselectAll();
 
     if (um != nullptr)
         UndoActionHelper::performAtomic(um, new AddNotesUndoAction(*this, toAdd, tm), "Paste Notes");
@@ -596,6 +582,7 @@ void MidiModel::pasteNotes(double targetBeat, juce::UndoManager* um, double clip
 
 void MidiModel::duplicateSelectedNotes(juce::UndoManager* um, double clipStart, double clipEnd, TrackModel* tm)
 {
+    if (tm != nullptr && !tm->canEditActiveClip()) return;
     auto selected = getSelectedNotes();
     if (selected.empty())
         return;
@@ -609,11 +596,10 @@ void MidiModel::duplicateSelectedNotes(juce::UndoManager* um, double clipStart, 
     }
 
     double totalSpan = maxBeat - minBeat;
-    double quantSpan = quantizeBeat(totalSpan);
+    double quantSpan = tm && isSnapEnabled() && snapDiv == SnapDivision::Bar
+        ? quantizeBeat(maxBeat, tm) - minBeat : quantizeBeat(totalSpan);
     if (quantSpan <= 0.0)
-        quantSpan = getSnapBeatInterval();
-
-    deselectAll();
+        quantSpan = tm ? getSnapBeatIntervalAt(minBeat, *tm) : getSnapBeatInterval();
 
     std::vector<NoteEvent> toAdd;
     for (auto n : selected)
@@ -639,6 +625,7 @@ void MidiModel::duplicateSelectedNotes(juce::UndoManager* um, double clipStart, 
 
     if (toAdd.empty())
         return;
+    deselectAll();
 
     if (um != nullptr)
         UndoActionHelper::performAtomic(um, new AddNotesUndoAction(*this, toAdd, tm), "Duplicate Notes");
@@ -652,6 +639,7 @@ void MidiModel::duplicateSelectedNotes(juce::UndoManager* um, double clipStart, 
 
 void MidiModel::deleteSelectedNotes(juce::UndoManager* um, TrackModel* tm)
 {
+    if (tm != nullptr && !tm->canEditActiveClip()) return;
     auto selected = getSelectedNotes();
     if (selected.empty())
         return;
@@ -671,9 +659,14 @@ void MidiModel::deleteSelectedNotes(juce::UndoManager* um, TrackModel* tm)
 
 void MidiModel::updateSnapshot()
 {
-    auto newSnap = std::make_shared<const std::vector<NoteEvent>>(notes);
+    auto sortedNotes = std::make_shared<std::vector<NoteEvent>>(notes);
+    std::sort(sortedNotes->begin(), sortedNotes->end(), [](const NoteEvent& a, const NoteEvent& b) {
+        if (a.startBeat != b.startBeat) return a.startBeat < b.startBeat;
+        if (a.pitch != b.pitch) return a.pitch < b.pitch;
+        return a.id < b.id;
+    });
     const juce::SpinLock::ScopedLockType sl(snapshotLock);
-    notesSnapshot = newSnap;
+    notesSnapshot = std::move(sortedNotes);
 }
 
 //==============================================================================

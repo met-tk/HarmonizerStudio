@@ -7,6 +7,7 @@
 #include "../core/UndoActions.h"
 #include "../core/Localization.h"
 #include "../core/ChordClassifier.h"
+#include "../core/ChordEditing.h"
 #include "SecondaryDominantAction.h"
 #include "../core/NoteEditOperations.h"
 #include "../core/SecondaryDominant.h"
@@ -173,12 +174,9 @@ void PianoRollCanvas::noteListChanged()
         const bool alreadySynced = clip->notes.size() == notes.size()
             && std::equal(clip->notes.begin(), clip->notes.end(), notes.begin(),
                 [](const NoteEvent& a, const NoteEvent& b) {
-                    return a.id == b.id && a.pitch == b.pitch
-                        && a.startBeat == b.startBeat && a.lengthBeats == b.lengthBeats
-                        && a.velocity == b.velocity && a.isSelected == b.isSelected
-                        && a.isMuted == b.isMuted;
+                    return a.sameContent(b) && a.isSelected == b.isSelected;
                 });
-        if (!alreadySynced)
+        if (!alreadySynced && trackModel.canEditActiveClip())
             trackModel.syncActiveClipNotes(notes);
     }
     repaint();
@@ -252,10 +250,7 @@ void PianoRollCanvas::tracksChanged()
         {
             for (size_t i = 0; i < clipNotes.size(); ++i)
             {
-                if (clipNotes[i].id != curNotes[i].id ||
-                    clipNotes[i].pitch != curNotes[i].pitch ||
-                    clipNotes[i].startBeat != curNotes[i].startBeat ||
-                    clipNotes[i].lengthBeats != curNotes[i].lengthBeats)
+                if (!clipNotes[i].sameContent(curNotes[i]))
                 {
                     differ = true;
                     break;
@@ -276,6 +271,19 @@ void PianoRollCanvas::tracksChanged()
         }
     }
     repaint();
+}
+
+void PianoRollCanvas::projectWillReplace()
+{
+    // IDs may be reused by the incoming document. Discard the old deferred
+    // preview before the new tracks can trigger a flush against those IDs.
+    stopTimer();
+    notePreviewPending = false;
+    auditionStopTimeMs = 0.0;
+    currentDrag = DragMode::None;
+    duplicatePreviewNotes.clear();
+    if (isSecondaryDominantPlacementActive())
+        cancelSecondaryDominantPlacement();
 }
 
 void PianoRollCanvas::activeClipChanged()
@@ -484,7 +492,7 @@ void PianoRollCanvas::cancelSecondaryDominantPlacement()
 void PianoRollCanvas::updateSecondaryDominantPlacement(float mouseX)
 {
     if (!isSecondaryDominantPlacementActive()) return;
-    placementAnchorBeat = midiModel.snapBeatToCellStart(xToBeat(mouseX));
+    placementAnchorBeat = midiModel.snapBeatToCellStart(xToBeat(mouseX), &trackModel);
     placementHasPointer = true;
     setMouseCursor(juce::MouseCursor::CrosshairCursor);
     repaint();
@@ -802,34 +810,41 @@ void PianoRollCanvas::mouseWheelMove(const juce::MouseEvent& e, const juce::Mous
 
 void PianoRollCanvas::showContextMenuForSelectedNotes(juce::Point<int> screenPos)
 {
+    const bool selected = midiModel.hasSelection();
+    const bool editable = selected && trackModel.canEditActiveClip();
+    const auto* destination = trackModel.getChordTrack();
+    const bool canAddChords = selected && (!destination || !destination->isLocked());
     juce::PopupMenu menu;
-    menu.addItem(1, tr("Quantize") + " (Q)");
-    menu.addItem(2, tr("Transpose +12 (Octave Up)"));
-    menu.addItem(3, tr("Transpose -12 (Octave Down)"));
+    menu.addItem(1, tr("Quantize") + " (Q)", editable);
+    menu.addItem(12, tr("Legato") + " (L)", editable);
     menu.addSeparator();
-    menu.addItem(4, tr("Duplicate (Ctrl+D)"));
-    menu.addItem(5, tr("Delete (Del)"));
+    menu.addItem(8, tr("Scale Transpose +1 (Alt+Up)"), editable);
+    menu.addItem(9, tr("Scale Transpose -1 (Alt+Down)"), editable);
+    menu.addItem(2, tr("Transpose +12 (Octave Up)"), editable);
+    menu.addItem(3, tr("Transpose -12 (Octave Down)"), editable);
     menu.addSeparator();
-    menu.addItem(6, tr("Secondary Dominant"));
+    menu.addItem(10, tr("Chord Invert Up (Ctrl+Up)"), editable);
+    menu.addItem(11, tr("Chord Invert Down (Ctrl+Down)"), editable);
+    menu.addItem(13, tr("Strum Chord"), editable);
+    menu.addItem(14, tr("Arpeggiate Chord"), editable);
     menu.addSeparator();
-    menu.addItem(7, tr("Add Selected Chords to Chord Track"));
+    menu.addItem(4, tr("Duplicate (Ctrl+D)"), editable);
+    menu.addItem(5, tr("Delete (Del)"), editable);
+    menu.addSeparator();
+    menu.addItem(6, tr("Secondary Dominant"), editable);
+    menu.addSeparator();
+    menu.addItem(7, tr("Add Selected Chords to Chord Track"), canAddChords);
 
     juce::Component::SafePointer<PianoRollCanvas> safeThis(this);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1)),
-                       [this, safeThis](int result) {
-        if (safeThis.getComponent() == nullptr) return;
-        const auto* activeTrack = trackModel.getTrackById(trackModel.getActiveTrackId());
-        if (activeTrack != nullptr && activeTrack->isLocked() && result >= 1 && result <= 5)
-            return;
+                       [this, safeThis, generation = trackModel.getProjectGeneration(),
+                        track = trackModel.getActiveTrackId(), part = trackModel.getActiveClipId()](int result) {
+        if (result == 0 || safeThis.getComponent() == nullptr || trackModel.getProjectGeneration() != generation
+            || trackModel.getActiveTrackId() != track || trackModel.getActiveClipId() != part
+            || (result != 7 && !trackModel.canEditActiveClip())) return;
         if (result == 1) // Quantize
         {
-            auto oldNotes = midiModel.getNotes();
-            auto newNotes = oldNotes;
-            for (auto& n : newNotes)
-                if (n.isSelected) n.startBeat = midiModel.quantizeBeat(n.startBeat);
-            UndoActionHelper::performAtomic(&undoManager,
-                new ModifyNotesUndoAction(midiModel, oldNotes, newNotes, "Quantize Selected Notes", &trackModel),
-                "Quantize Selected Notes");
+            NoteEditOperations::quantizeSelectedNotes(midiModel, trackModel, undoManager);
         }
         else if (result == 2) // Octave Up
         {
@@ -838,6 +853,48 @@ void PianoRollCanvas::showContextMenuForSelectedNotes(juce::Point<int> screenPos
         else if (result == 3) // Octave Down
         {
             NoteEditOperations::transposeSelectedOctave(midiModel, trackModel, undoManager, -1);
+        }
+        else if (result == 8)
+        {
+            NoteEditOperations::transposeSelectedInScale(midiModel, trackModel, undoManager, 1);
+        }
+        else if (result == 9)
+        {
+            NoteEditOperations::transposeSelectedInScale(midiModel, trackModel, undoManager, -1);
+        }
+        else if (result == 10 || result == 11)
+        {
+            const auto plan = ChordEditing::changeVoicing(midiModel, trackModel,
+                midiModel.getSelectedNotes(),
+                result == 10 ? ChordShapeVoicing::InvertUp : ChordShapeVoicing::InvertDown);
+            if (!plan.succeeded())
+            {
+                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                    tr("Change Chord Voicing"), plan.error);
+                return;
+            }
+            if (!plan.hasChanges()) return;
+            const auto before = midiModel.getNotes();
+            auto after = before;
+            for (const auto& changed : plan.changedNotes)
+                for (auto& note : after)
+                    if (note.id == changed.id) { note.pitch = changed.pitch; break; }
+            UndoActionHelper::performAtomic(&undoManager,
+                new ModifyClipNotesUndoAction(midiModel, trackModel, trackModel.getActiveTrackId(),
+                                              trackModel.getActiveClipId(), before, after),
+                "Change Chord Voicing");
+        }
+        else if (result == 12)
+        {
+            NoteEditOperations::legatoSelectedNotes(midiModel, trackModel, undoManager);
+        }
+        else if (result == 13)
+        {
+            NoteEditOperations::strumSelectedChord(midiModel, trackModel, undoManager);
+        }
+        else if (result == 14)
+        {
+            NoteEditOperations::arpeggiateSelectedChord(midiModel, trackModel, undoManager);
         }
         else if (result == 4) // Duplicate
         {
@@ -858,88 +915,93 @@ void PianoRollCanvas::showContextMenuForSelectedNotes(juce::Point<int> screenPos
                         canvas->beginSecondaryDominantPlacement(std::move(groups));
                 });
         }
-        else if (result == 7) // Add Selected Chords to Chord Track
-        {
-            auto sel = midiModel.getSelectedNotes();
-            if (sel.empty())
-            {
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                    tr("Add Selected Chords to Chord Track"),
-                    tr("No notes selected. Please select notes first."));
-                return;
-            }
-
-            const double barLength = (double)midiModel.getTimeSigNumerator() * 4.0
-                / (double)std::max(1, midiModel.getTimeSigDenominator());
-            const auto groups = ChordClassifier::identifyChordGroups(sel, barLength,
-                [this](double beat) {
-                    const auto layout = midiModel.getEffectiveLayoutAtBeat(beat, &trackModel);
-                    return ChordAnalysisContext { layout.tonicPc, layout.scaleName,
-                                                  layout.tonicName };
-                });
-            if (std::none_of(groups.begin(), groups.end(), [](const auto& group) {
-                    return group.chord.confidence >= 0.5;
-                }))
-            {
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                    tr("Add Selected Chords to Chord Track"),
-                    tr("Select at least one clear chord or arpeggio."));
-                return;
-            }
-
-            auto* chordTrk = trackModel.getChordTrack();
-            if (chordTrk == nullptr)
-                chordTrk = trackModel.addTrack("Chord Track", TrackType::Chord);
-            if (chordTrk == nullptr) return;
-
-            const auto oldChords = chordTrk->getChords();
-            auto newChords = oldChords;
-            int64_t nextId = juce::Time::currentTimeMillis();
-            for (const auto& existing : oldChords)
-                nextId = std::max(nextId, existing.id + 1);
-            int inserted = 0;
-            int collisions = 0;
-            for (size_t index = 0; index < groups.size(); ++index)
-            {
-                const auto& group = groups[index];
-                if (group.chord.confidence < 0.5) continue;
-                double length = std::max(0.25, group.endBeat - group.startBeat);
-                if (index + 1 < groups.size())
-                    length = std::min(length, groups[index + 1].startBeat - group.startBeat);
-                if (length <= 0.01) continue;
-                if (!trackModel.canPlaceEvent(chordTrk->getId(), group.startBeat, length))
-                {
-                    ++collisions;
-                    continue;
-                }
-                ChordEvent c;
-                c.id = nextId++;
-                c.startBeat = group.startBeat;
-                c.lengthBeats = length;
-                c.chordName = group.chord.fullName;
-                c.romanNumeral = group.chord.romanNumeral;
-                c.color = juce::Colour(0xfff59e0b);
-                newChords.push_back(c);
-                ++inserted;
-            }
-            if (inserted > 0)
-            {
-                std::stable_sort(newChords.begin(), newChords.end(),
-                    [](const ChordEvent& a, const ChordEvent& b) {
-                        return a.startBeat < b.startBeat;
-                    });
-                UndoActionHelper::performAtomic(&undoManager,
-                    new ModifyChordsUndoAction(trackModel, chordTrk->getId(), oldChords, newChords, "Add Chord to Chord Track"),
-                    "Add Chord to Chord Track");
-            }
-            if (collisions > 0)
-            {
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                    tr("Add Selected Chords to Chord Track"),
-                    juce::String(collisions) + " " + tr("chord positions were skipped because the chord track is occupied."));
-            }
-        }
+        else if (result == 7)
+            addSelectedChordsToTrack();
     });
+}
+
+void PianoRollCanvas::addSelectedChordsToTrack()
+{
+    auto* chordTrk = trackModel.getChordTrack();
+    if (chordTrk && chordTrk->isLocked()) return;
+    auto sel = midiModel.getSelectedNotes();
+    if (sel.empty())
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+            tr("Add Selected Chords to Chord Track"),
+            tr("No notes selected. Please select notes first."));
+        return;
+    }
+
+    const double barLength = (double)midiModel.getTimeSigNumerator() * 4.0
+        / (double)std::max(1, midiModel.getTimeSigDenominator());
+    const auto groups = ChordClassifier::identifyChordGroups(sel, barLength,
+        [this](double beat) {
+            const auto layout = midiModel.getEffectiveLayoutAtBeat(beat, &trackModel);
+            return ChordAnalysisContext { layout.tonicPc, layout.scaleName,
+                                          layout.tonicName };
+        }, &trackModel);
+    if (std::none_of(groups.begin(), groups.end(), [](const auto& group) {
+            return group.chord.confidence >= 0.5;
+        }))
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+            tr("Add Selected Chords to Chord Track"),
+            tr("Select at least one clear chord or arpeggio."));
+        return;
+    }
+
+    if (chordTrk == nullptr)
+        chordTrk = trackModel.addTrack("Chord Track", TrackType::Chord);
+    if (chordTrk == nullptr) return;
+
+    const auto oldChords = chordTrk->getChords();
+    auto newChords = oldChords;
+    int64_t nextId = juce::Time::currentTimeMillis();
+    for (const auto& existing : oldChords)
+        nextId = std::max(nextId, existing.id + 1);
+    int inserted = 0;
+    int collisions = 0;
+    for (size_t index = 0; index < groups.size(); ++index)
+    {
+        const auto& group = groups[index];
+        if (group.chord.confidence < 0.5) continue;
+        double length = std::max(0.25, group.endBeat - group.startBeat);
+        if (index + 1 < groups.size())
+            length = std::min(length, groups[index + 1].startBeat - group.startBeat);
+        if (length <= 0.01) continue;
+        if (!trackModel.canPlaceEvent(chordTrk->getId(), group.startBeat, length))
+        {
+            ++collisions;
+            continue;
+        }
+        ChordEvent c;
+        c.id = nextId++;
+        c.startBeat = group.startBeat;
+        c.lengthBeats = length;
+        c.root = group.chord.rootPitchClass;
+        c.chordName = group.chord.fullName;
+        c.romanNumeral = group.chord.romanNumeral;
+        c.color = juce::Colour(0xfff59e0b);
+        newChords.push_back(c);
+        ++inserted;
+    }
+    if (inserted > 0)
+    {
+        std::stable_sort(newChords.begin(), newChords.end(),
+            [](const ChordEvent& a, const ChordEvent& b) {
+                return a.startBeat < b.startBeat;
+            });
+        UndoActionHelper::performAtomic(&undoManager,
+            new ModifyChordsUndoAction(trackModel, chordTrk->getId(), oldChords, newChords, "Add Chord to Chord Track"),
+            "Add Chord to Chord Track");
+    }
+    if (collisions > 0)
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+            tr("Add Selected Chords to Chord Track"),
+            juce::String(collisions) + " " + tr("chord positions were skipped because the chord track is occupied."));
+    }
 }
 
 void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
@@ -1006,8 +1068,9 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
     dragStartPitch = yToPitch((float)e.y);
 
     auto tool = midiModel.getCurrentTool();
-    const auto* activeTrackForEdit = trackModel.getTrackById(trackModel.getActiveTrackId());
-    const bool activeTrackLocked = (activeTrackForEdit != nullptr && activeTrackForEdit->isLocked());
+    // The piano roll is only a mirror. Without a writable part there is
+    // nowhere to persist a new note when focus changes or the project saves.
+    const bool readOnly = !trackModel.canEditActiveClip();
 
     if (tool != ToolType::Select)
         if (const auto* inactive = findInactiveClipAt(e.getPosition()))
@@ -1033,7 +1096,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
 
             if (e.mods.isAltDown())
             {
-                if (activeTrackLocked) return;
+                if (readOnly) return;
                 // Alt + Drag Duplicate: clone current selected notes or this note
                 if (!isAlreadySel)
                     midiModel.selectNote(noteId, false);
@@ -1078,7 +1141,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
             // Capture initialNotesState AFTER updating selection so dragging directly moves this note!
             captureInitialNotesForDrag();
 
-            if (activeTrackLocked)
+            if (readOnly)
             {
                 currentDrag = DragMode::None;
             }
@@ -1141,7 +1204,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
         // 3. Third priority: Check clip boundary resizing on active track
         bool nearClipLeft = false, nearClipRight = false;
         int64_t bndClipId = findClipBoundaryAt(e.getPosition(), nearClipLeft, nearClipRight);
-        if (!activeTrackLocked && bndClipId >= 0 && (nearClipLeft || nearClipRight))
+        if (!readOnly && bndClipId >= 0 && (nearClipLeft || nearClipRight))
         {
             if (auto* activeTrk = trackModel.getTrackById(trackModel.getActiveTrackId()))
             {
@@ -1164,11 +1227,11 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
             activeNoteId = -1;
             if (e.mods.isAltDown())
             {
-                if (activeTrackLocked) return;
+                if (readOnly) return;
                 // Alt + Click on empty canvas draws a new note (Draw tool behavior)
                 captureInitialNotesForDrag();
-                double snapBeat = midiModel.snapBeatToCellStart(dragStartBeat);
-                double snapLen = midiModel.getSnapBeatInterval();
+                double snapBeat = midiModel.snapBeatToCellStart(dragStartBeat, &trackModel);
+                double snapLen = midiModel.getSnapBeatIntervalAt(snapBeat, trackModel);
                 if (snapLen <= 0.0) snapLen = 1.0;
 
                 if (const auto* clip = trackModel.getActiveClip())
@@ -1200,11 +1263,11 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
 
             if (e.getNumberOfClicks() >= 2)
             {
-                if (activeTrackLocked) return;
+                if (readOnly) return;
                 // Cubase logic: double-click 2nd press creates note and immediately allows dragging its length
                 captureInitialNotesForDrag();
-                double snapBeat = midiModel.snapBeatToCellStart(dragStartBeat);
-                double snapLen = midiModel.getSnapBeatInterval();
+                double snapBeat = midiModel.snapBeatToCellStart(dragStartBeat, &trackModel);
+                double snapLen = midiModel.getSnapBeatIntervalAt(snapBeat, trackModel);
                 if (snapLen <= 0.0) snapLen = 1.0;
 
                 if (const auto* clip = trackModel.getActiveClip())
@@ -1247,10 +1310,10 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
     }
     else if (tool == ToolType::Draw)
     {
-        if (activeTrackLocked) return;
+        if (readOnly) return;
         captureInitialNotesForDrag();
-        double snapBeat = midiModel.snapBeatToCellStart(dragStartBeat);
-        double snapLen = midiModel.getSnapBeatInterval();
+        double snapBeat = midiModel.snapBeatToCellStart(dragStartBeat, &trackModel);
+        double snapLen = midiModel.getSnapBeatIntervalAt(snapBeat, trackModel);
         if (snapLen <= 0.0) snapLen = 1.0;
 
         if (const auto* clip = trackModel.getActiveClip())
@@ -1280,14 +1343,14 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
     }
     else if (tool == ToolType::Split)
     {
-        if (activeTrackLocked) return;
+        if (readOnly) return;
         bool nl, nr;
         int64_t noteId = findNoteAt(e.getPosition(), nl, nr);
         if (noteId >= 0)
         {
             if (const auto* n = midiModel.findNoteById(noteId))
             {
-                double splitBeat = midiModel.quantizeBeat(dragStartBeat);
+                double splitBeat = midiModel.quantizeBeat(dragStartBeat, &trackModel);
                 if (splitBeat > n->startBeat && splitBeat < (n->startBeat + n->lengthBeats))
                 {
                     NoteEvent left = *n;
@@ -1312,7 +1375,7 @@ void PianoRollCanvas::mouseDown(const juce::MouseEvent& e)
     }
     else if (tool == ToolType::Erase)
     {
-        if (activeTrackLocked) return;
+        if (readOnly) return;
         bool nl, nr;
         int64_t noteId = findNoteAt(e.getPosition(), nl, nr);
         if (noteId >= 0)
@@ -1399,7 +1462,7 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
         {
             // Requirement 7: Absolute Note-Head Quantize Snapping
             double targetStart = primaryNote->startBeat + (currentBeat - dragStartBeat);
-            double snappedTarget = midiModel.quantizeBeat(targetStart);
+            double snappedTarget = midiModel.quantizeBeat(targetStart, &trackModel);
             deltaBeat = snappedTarget - primaryNote->startBeat;
         }
         else
@@ -1459,7 +1522,7 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
         if (!e.mods.isCtrlDown() && midiModel.isSnapEnabled() && primaryNote != nullptr)
         {
             double targetEnd = primaryNote->startBeat + primaryNote->lengthBeats + deltaLen;
-            double snappedEnd = midiModel.quantizeBeat(targetEnd);
+            double snappedEnd = midiModel.quantizeBeat(targetEnd, &trackModel);
             deltaLen = (snappedEnd - primaryNote->startBeat) - primaryNote->lengthBeats;
         }
 
@@ -1470,7 +1533,8 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
             return;
         lastDragBeatDelta = deltaLen;
         dragDeltaInitialized = true;
-        double minLen = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0625;
+        double minLen = midiModel.isSnapEnabled() ? midiModel.getSnapBeatIntervalAt(
+            primaryNote ? primaryNote->startBeat : currentBeat, trackModel) : 0.0625;
         if (minLen <= 0.0) minLen = 0.0625;
         bool changed = false;
         auto& currentNotes = midiModel.getNotes();
@@ -1499,7 +1563,7 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
         if (!e.mods.isCtrlDown() && midiModel.isSnapEnabled() && primaryNote != nullptr)
         {
             double targetStart = primaryNote->startBeat + deltaStart;
-            double snappedStart = midiModel.quantizeBeat(targetStart);
+            double snappedStart = midiModel.quantizeBeat(targetStart, &trackModel);
             deltaStart = snappedStart - primaryNote->startBeat;
         }
 
@@ -1510,7 +1574,8 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
             return;
         lastDragBeatDelta = deltaStart;
         dragDeltaInitialized = true;
-        double minLen = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.0625;
+        double minLen = midiModel.isSnapEnabled() ? midiModel.getSnapBeatIntervalAt(
+            primaryNote ? primaryNote->startBeat : currentBeat, trackModel) : 0.0625;
         if (minLen <= 0.0) minLen = 0.0625;
         bool changed = false;
         auto& currentNotes = midiModel.getNotes();
@@ -1522,7 +1587,7 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
             if (n != nullptr)
             {
                 const double newStart = std::clamp(initNote.startBeat + deltaStart,
-                    clipStart, initNote.startBeat + initNote.lengthBeats - minLen);
+                    clipStart, std::max(clipStart, initNote.startBeat + initNote.lengthBeats - minLen));
                 const double newLen = (initNote.startBeat + initNote.lengthBeats) - newStart;
                 if (newLen >= minLen)
                 {
@@ -1543,11 +1608,11 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
             double newLen = currentBeat - n->startBeat;
             if (midiModel.isSnapEnabled())
             {
-                double snapInt = midiModel.getSnapBeatInterval();
+                const double snapInt = midiModel.getSnapBeatIntervalAt(n->startBeat, trackModel);
                 if (snapInt > 0.0001)
-                    newLen = std::max(snapInt, midiModel.quantizeBeat(newLen));
+                    newLen = std::max(snapInt, midiModel.quantizeBeat(currentBeat, &trackModel) - n->startBeat);
             }
-            double minLen = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 0.03125;
+            double minLen = midiModel.isSnapEnabled() ? midiModel.getSnapBeatIntervalAt(n->startBeat, trackModel) : 0.03125;
             if (minLen <= 0.0) minLen = 0.03125;
             double clipEnd = 1e9;
             if (const auto* clip = trackModel.getActiveClip())
@@ -1589,9 +1654,8 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
         double delta = currentBeat - dragStartBeat;
         if (midiModel.isSnapEnabled())
         {
-            double snapInt = midiModel.getSnapBeatInterval();
-            if (snapInt > 0.0)
-                delta = std::round(delta / snapInt) * snapInt;
+            const double anchor = clipInitialStartBeat + clipInitialLengthBeats;
+            delta = midiModel.quantizeBeat(anchor + delta, &trackModel) - anchor;
         }
 
         if (auto* activeTrk = trackModel.getTrackById(trackModel.getActiveTrackId()))
@@ -1615,9 +1679,8 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
         double delta = currentBeat - dragStartBeat;
         if (midiModel.isSnapEnabled())
         {
-            double snapInt = midiModel.getSnapBeatInterval();
-            if (snapInt > 0.0)
-                delta = std::round(delta / snapInt) * snapInt;
+            const double anchor = clipInitialStartBeat;
+            delta = midiModel.quantizeBeat(anchor + delta, &trackModel) - anchor;
         }
 
         if (auto* activeTrk = trackModel.getTrackById(trackModel.getActiveTrackId()))
@@ -1656,7 +1719,7 @@ void PianoRollCanvas::mouseDrag(const juce::MouseEvent& e)
         else if (midiModel.isSnapEnabled() && primaryNote != nullptr)
         {
             double targetStart = primaryNote->startBeat + (currentBeat - dragStartBeat);
-            double snappedTarget = midiModel.quantizeBeat(targetStart);
+            double snappedTarget = midiModel.quantizeBeat(targetStart, &trackModel);
             deltaBeat = snappedTarget - primaryNote->startBeat;
         }
         else
@@ -2074,7 +2137,8 @@ void PianoRollCanvas::paint(juce::Graphics& g)
         // Sub-lines inside this bar based on active Snap interval
         if (prBarSkip <= 1)
         {
-            double snapStep = midiModel.isSnapEnabled() ? midiModel.getSnapBeatInterval() : 1.0;
+            double snapStep = midiModel.isSnapEnabled()
+                ? (midiModel.getSnapDivision() == SnapDivision::Bar ? bar.lengthBeats : midiModel.getSnapBeatInterval()) : 1.0;
             if ((double)pixelsPerBeat * snapStep >= 3.0)
             {
                 if (midiModel.isSnapTriplet())
@@ -2200,7 +2264,7 @@ void PianoRollCanvas::paint(juce::Graphics& g)
                         {
                             g.setColour(noteCol.withAlpha(0.55f));
                             g.setFont(CubaseTheme::getFont(10.0f, true));
-                            juce::String pName = ScaleDefinitions::getPitchName(in.pitch) + juce::String((in.pitch / 12) - 1);
+                            juce::String pName = midiModel.getEffectiveLayoutAtBeat(in.startBeat, &trackModel).pitchLabel(in.pitch);
                             g.drawText(pName, noteRect.reduced(3.0f, 0.0f).toNearestInt(), juce::Justification::centredLeft);
                         }
                     }
@@ -2260,7 +2324,7 @@ void PianoRollCanvas::paint(juce::Graphics& g)
                     {
                         g.setColour(trkCol.withAlpha(0.50f));
                         g.setFont(CubaseTheme::getFont(10.0f, true));
-                        juce::String pName = ScaleDefinitions::getPitchName(gn.pitch) + juce::String((gn.pitch / 12) - 1);
+                        juce::String pName = midiModel.getEffectiveLayoutAtBeat(gn.startBeat, &trackModel).pitchLabel(gn.pitch);
                         g.drawText(pName, ghostRect.reduced(3.0f, 0.0f).toNearestInt(), juce::Justification::centredLeft);
                     }
                 }
@@ -2278,7 +2342,7 @@ void PianoRollCanvas::paint(juce::Graphics& g)
     const auto globalLayout = ScaleDefinitions::computeLayout(
         midiModel.getKeySignature().rootPitchClass, midiModel.getScaleName());
     std::unordered_map<const ModeEvent*, KeyLayout> modeLayouts;
-    std::array<juce::String, 128> pitchLabels;
+    std::unordered_map<const KeyLayout*, std::array<juce::String, 128>> labelsByLayout;
     const bool showNoteLabels = noteHeight >= 11.0f;
     if (showNoteLabels)
         g.setFont(juce::FontOptions(std::clamp(noteHeight - 4.0f, 9.0f, 12.0f)).withStyle("bold"));
@@ -2338,18 +2402,8 @@ void PianoRollCanvas::paint(juce::Graphics& g)
         // Note name label
         if (nw > 22.0f && showNoteLabels)
         {
-            juce::String label;
-            if (note.pitch >= 0 && note.pitch < (int)pitchLabels.size())
-            {
-                auto& cached = pitchLabels[(size_t)note.pitch];
-                if (cached.isEmpty())
-                    cached = ScaleDefinitions::getPitchName(note.pitch)
-                        + juce::String((note.pitch / 12) - 1);
-                label = cached;
-            }
-            else
-                label = ScaleDefinitions::getPitchName(note.pitch)
-                    + juce::String((note.pitch / 12) - 1);
+            auto& label = labelsByLayout[layout][(size_t)std::clamp(note.pitch, 0, 127)];
+            if (label.isEmpty()) label = layout->pitchLabel(note.pitch);
             g.setColour(juce::Colours::white.withAlpha(note.isMuted ? 0.72f : 0.96f));
             g.drawText(label, noteRect.reduced(3.0f, 0.0f).toNearestInt(), juce::Justification::centredLeft);
         }
@@ -2613,9 +2667,43 @@ PianoRollComponent::~PianoRollComponent()
 
 void PianoRollComponent::scrollToPitch(int pitch)
 {
-    int targetY = (int)canvas.pitchToY(pitch) - viewport.getHeight() / 2;
+    int targetY = (int)(canvas.pitchToY(pitch) + canvas.getNoteHeight() * 0.5f) - viewport.getViewHeight() / 2;
     viewport.setViewPosition(viewport.getViewPositionX(), std::max(0, targetY));
     keyboardViewport.setViewPosition(0, viewport.getViewPositionY());
+}
+
+void PianoRollComponent::revealActiveNotes()
+{
+    const auto* clip = trackModel.getActiveClip();
+    if (!clip || clip->notes.empty() || viewport.getViewWidth() <= 0 || viewport.getViewHeight() <= 0) return;
+
+    const double ppb = canvas.getPixelsPerBeat();
+    const double left = viewport.getViewPositionX() / ppb;
+    const double right = (viewport.getViewPositionX() + viewport.getViewWidth()) / ppb;
+    const auto top = (float)viewport.getViewPositionY();
+    const auto bottom = top + (float)viewport.getViewHeight();
+    const NoteEvent* first = &clip->notes.front();
+    std::array<int, 128> pitches {};
+    int count = 0;
+    for (const auto& note : clip->notes)
+    {
+        if (note.startBeat < first->startBeat) first = &note;
+        if (note.startBeat >= right || note.startBeat + note.lengthBeats <= left) continue;
+        const auto y = canvas.pitchToY(note.pitch);
+        if (y >= top && y + canvas.getNoteHeight() <= bottom) return;
+        ++pitches[(size_t)std::clamp(note.pitch, 0, 127)];
+        ++count;
+    }
+    if (count == 0)
+    {
+        scrollToBeat(first->startBeat);
+        const auto y = canvas.pitchToY(first->pitch);
+        if (y < top || y + canvas.getNoteHeight() > bottom) scrollToPitch(first->pitch);
+        return;
+    }
+    int midpoint = count / 2;
+    for (int pitch = 0; pitch < 128; ++pitch)
+        if ((midpoint -= pitches[(size_t)pitch]) < 0) { scrollToPitch(pitch); break; }
 }
 
 void PianoRollComponent::scrollToBeat(double beat)
@@ -2757,6 +2845,8 @@ void PianoRollComponent::syncViews()
 
 void PianoRollComponent::resized()
 {
+    const int oldY = viewport.getViewPositionY();
+    const int oldHeight = viewport.getViewHeight();
     auto area = getLocalBounds();
 
     int keyboardWidth = 64;
@@ -2770,14 +2860,19 @@ void PianoRollComponent::resized()
     ruler->setBounds(rulerRow);
 
     // Below Ruler: Global Track Overview Lane (Chords & Markers/Modes)
-    auto overviewRow = area.removeFromTop(overviewHeight);
+    // Constrain the two auxiliary lanes only while the lower zone is short.
+    // Retain the user's splitter settings when the window grows again.
+    const int laneBudget = std::max(59, area.getHeight() - 2 * splitterThickness - 140);
+    const int overview = std::clamp(laneBudget - velocityHeight, 24, overviewHeight);
+    const int velocity = std::clamp(laneBudget - overview, 35, velocityHeight);
+    auto overviewRow = area.removeFromTop(overview);
     overviewLane->setBounds(overviewRow);
 
     // Draggable Splitter between Overview Lane and Piano Roll canvas
     overviewSplitter->setBounds(area.removeFromTop(splitterThickness));
 
     // Bottom: Velocity Lane
-    auto velocityRow = area.removeFromBottom(velocityHeight);
+    auto velocityRow = area.removeFromBottom(velocity);
     velocityRow.removeFromLeft(keyboardWidth);
     velocityLane->setBounds(velocityRow);
 
@@ -2791,6 +2886,9 @@ void PianoRollComponent::resized()
 
     // Center: Piano Roll Viewport
     viewport.setBounds(area);
+    if (oldY > 0 && oldHeight > 0 && viewport.getViewHeight() > 0)
+        viewport.setViewPosition(viewport.getViewPositionX(),
+                                 std::max(0, oldY + (oldHeight - viewport.getViewHeight()) / 2));
 
     updateHorizontalExtent();
     syncViews();

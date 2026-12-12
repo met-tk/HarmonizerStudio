@@ -53,6 +53,7 @@ public:
         setLaneVisibility(chord, mode, marker, showTimeSigLane);
     }
 
+    void projectWillReplace() override;
     void tracksChanged() override         { repaint(); }
     void markersChanged() override        { repaint(); }
     void chordsChanged() override         { repaint(); }
@@ -62,12 +63,16 @@ public:
     enum class SelectedEventType { None, Chord, Mode, Marker, TimeSignature };
 
     bool hasSelection() const { return selectedType != SelectedEventType::None; }
+    bool canEditSelection() const { return editable(selectedType); }
     void clearSelection();
     void deleteSelectedEvent();
 
     std::function<void()> onFocusGained;
 
 private:
+    friend struct TimelineEditSessionTests;
+    const Track* trackFor(SelectedEventType type) const;
+    bool editable(SelectedEventType type) const;
     TrackModel& trackModel;
     MidiModel& midiModel;
     juce::UndoManager& undoManager;
@@ -106,6 +111,7 @@ private:
     struct HitTestResult
     {
         SelectedEventType type = SelectedEventType::None;
+        int trackId = -1;
         int64_t intId = -1;
         juce::String strId;
         double startBeat = 0.0;
@@ -115,12 +121,13 @@ private:
 
     HitTestResult hitTestEvent(juce::Point<int> pos) const;
     void showContextMenu(const HitTestResult& hit, juce::Point<int> screenPos);
+    void handleContextMenuResult(const HitTestResult& hit, uint64_t generation, int result);
     void openEditorForEvent(const HitTestResult& hit);
 
     void copySelectedEvent();
     void cutSelectedEvent();
     void pasteEvent();
-    void duplicateSelectedEvent();
+    void duplicateSelectedEvent(bool selectCopy = true);
 
     struct OverviewClipboardItem
     {

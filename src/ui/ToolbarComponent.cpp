@@ -1,6 +1,8 @@
 #include "ToolbarComponent.h"
 #include "CubaseTheme.h"
+#include "../core/AppStateManager.h"
 #include "../core/Localization.h"
+#include "../core/ProjectFile.h"
 
 namespace Harmonizer
 {
@@ -125,6 +127,166 @@ void ToolbarComponent::VectorIconButton::paintButton(juce::Graphics& g, bool isM
 
 
 //==============================================================================
+// DragMidiButton Implementation
+//==============================================================================
+ToolbarComponent::DragMidiButton::DragMidiButton(MidiModel& model, TrackModel*& trackModelRef)
+    : midiModel(model), trackModel(trackModelRef)
+{
+    setMouseCursor(juce::MouseCursor::DraggingHandCursor);
+    refreshText();
+}
+
+void ToolbarComponent::DragMidiButton::refreshText()
+{
+    const bool chinese = Localization::getInstance().getLanguage() == Language::SimplifiedChinese;
+    setTooltip(chinese
+        ? juce::String::fromUTF8(u8"按住并拖入 DAW（Cubase / Ableton / FL Studio）直接导出选区或当前片段 MIDI；单击可另存为 .mid 文件")
+        : juce::String("Drag onto your DAW to export the selected notes or active clip as MIDI; click to save a .mid file."));
+    repaint();
+}
+
+void ToolbarComponent::DragMidiButton::paint(juce::Graphics& g)
+{
+    auto bounds = getLocalBounds().toFloat().reduced(0.5f);
+    if (pressed)
+        bounds = bounds.translated(0.0f, 0.5f);
+
+    juce::Colour bgCol = CubaseTheme::buttonBackground();
+    juce::Colour borderCol = CubaseTheme::accentCyan().withAlpha(0.55f);
+    juce::Colour fgCol = CubaseTheme::textPrimary();
+    if (pressed)
+    {
+        bgCol = bgCol.brighter(0.14f);
+        borderCol = CubaseTheme::accentCyan();
+    }
+    else if (hovered)
+    {
+        bgCol = CubaseTheme::accentCyan().withAlpha(0.14f);
+        borderCol = CubaseTheme::accentCyan();
+        fgCol = CubaseTheme::accentCyan().brighter(0.35f);
+    }
+
+    g.setColour(bgCol);
+    g.fillRoundedRectangle(bounds, 3.5f);
+    g.setColour(borderCol);
+    g.drawRoundedRectangle(bounds, 3.5f, 1.0f);
+
+    auto content = bounds.reduced(6.0f, 4.0f);
+    auto iconBox = content.removeFromLeft(14.0f);
+    const float ix = iconBox.getX() + 1.0f;
+    const float iy = iconBox.getCentreY() - 5.5f;
+    g.setColour(hovered ? CubaseTheme::accentCyan() : CubaseTheme::textSecondary());
+    g.drawRoundedRectangle(ix, iy, 9.0f, 11.0f, 1.5f, 1.2f);
+    g.drawLine(ix + 5.0f, iy + 5.5f, ix + 12.0f, iy + 5.5f, 1.3f);
+    g.drawLine(ix + 9.5f, iy + 3.2f, ix + 12.0f, iy + 5.5f, 1.3f);
+    g.drawLine(ix + 9.5f, iy + 7.8f, ix + 12.0f, iy + 5.5f, 1.3f);
+
+    content.removeFromLeft(4.0f);
+    const bool chinese = Localization::getInstance().getLanguage() == Language::SimplifiedChinese;
+    g.setFont(CubaseTheme::getFont(11.5f, true));
+    g.setColour(fgCol);
+    g.drawFittedText(chinese ? juce::String::fromUTF8(u8"拖拽 MIDI") : juce::String("Drag MIDI"),
+                     content.toNearestInt(), juce::Justification::centred, 1);
+}
+
+void ToolbarComponent::DragMidiButton::mouseEnter(const juce::MouseEvent&)
+{
+    hovered = true;
+    repaint();
+}
+
+void ToolbarComponent::DragMidiButton::mouseExit(const juce::MouseEvent&)
+{
+    hovered = false;
+    pressed = false;
+    repaint();
+}
+
+void ToolbarComponent::DragMidiButton::mouseDown(const juce::MouseEvent& e)
+{
+    dragStarted = false;
+    pressed = e.mods.isLeftButtonDown();
+    repaint();
+}
+
+juce::File ToolbarComponent::DragMidiButton::buildDragExportFile() const
+{
+    auto dir = AppStateManager::getAppDataDir().getChildFile("drag_export");
+    juce::String baseName = midiModel.hasSelection() ? "Harmonizer_Selection" : "Harmonizer_Clip";
+    if (!midiModel.hasSelection() && trackModel != nullptr)
+    {
+        if (const auto* clip = trackModel->getActiveClip())
+        {
+            const auto safe = clip->name.retainCharacters(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_- ");
+            if (safe.trim().isNotEmpty())
+                baseName = safe.trim().replaceCharacter(' ', '_');
+        }
+    }
+    return dir.getChildFile(baseName + ".mid");
+}
+
+static void showMidiExportError(bool empty)
+{
+    juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+        tr("MIDI Export Failed"), empty ? tr("No unmuted notes in the selection or active clip.")
+                                       : tr("The MIDI file could not be written."));
+}
+
+void ToolbarComponent::DragMidiButton::mouseDrag(const juce::MouseEvent& e)
+{
+    if (dragStarted || !e.mods.isLeftButtonDown() || e.getDistanceFromDragStart() < 4)
+        return;
+
+    dragStarted = true;
+    pressed = false;
+    repaint();
+
+    const juce::File targetFile = buildDragExportFile();
+    if (ProjectFile::exportSelectionOrActiveClipMidi(midiModel, trackModel, targetFile)
+        && targetFile.existsAsFile())
+    {
+        juce::DragAndDropContainer::performExternalDragDropOfFiles(
+            { targetFile.getFullPathName() }, false, this);
+    }
+    else
+        showMidiExportError(!ProjectFile::hasExportableNotes(midiModel, trackModel));
+}
+
+void ToolbarComponent::DragMidiButton::mouseUp(const juce::MouseEvent& e)
+{
+    const bool wasPressed = pressed;
+    pressed = false;
+    repaint();
+    if (!wasPressed || dragStarted || !getLocalBounds().contains(e.getPosition()))
+        return;
+
+    if (!ProjectFile::hasExportableNotes(midiModel, trackModel))
+    {
+        showMidiExportError(true);
+        return;
+    }
+    juce::FileChooser chooser(
+        Localization::getInstance().getLanguage() == Language::SimplifiedChinese
+            ? juce::String::fromUTF8(u8"导出选中音符 / 活动片段为 MIDI")
+            : juce::String("Export Selection / Active Clip MIDI"),
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+            .getChildFile(buildDragExportFile().getFileName()), "*.mid");
+    if (chooser.browseForFileToSave(true))
+    {
+        auto target = chooser.getResult();
+        if (target != juce::File())
+        {
+            if (target.getFileExtension().isEmpty())
+                target = target.withFileExtension("mid");
+            if (!ProjectFile::exportSelectionOrActiveClipMidi(midiModel, trackModel, target))
+                showMidiExportError(!ProjectFile::hasExportableNotes(midiModel, trackModel));
+        }
+    }
+}
+
+
+//==============================================================================
 // ToolbarComponent Implementation
 //==============================================================================
 ToolbarComponent::ToolbarComponent(MidiModel& model,
@@ -206,6 +368,9 @@ ToolbarComponent::ToolbarComponent(MidiModel& model,
     };
     addAndMakeVisible(btnInspectorSections);
 
+    // 7b. External Drag-and-Drop MIDI Export Button
+    addAndMakeVisible(btnDragMidi);
+
     // 8. Multi-track visible in Piano Roll
     btnVisibleTracks.setButtonText(juce::String::fromUTF8(u8"显示轨道"));
     btnVisibleTracks.setTooltip(juce::String::fromUTF8(u8"选择在钢琴卷帘窗中并发显示的轨道 (Visible Tracks)"));
@@ -284,6 +449,7 @@ void ToolbarComponent::themeChanged()
     snapCombo.repaint();
     btnToggleLeftZone.repaint();
     btnToggleRightZone.repaint();
+    btnDragMidi.repaint();
     btnSelect.repaint();
     btnSplit.repaint();
     btnErase.repaint();
@@ -334,6 +500,7 @@ void ToolbarComponent::languageChanged()
     btnSnapToggle.setButtonText(tr("Snap [J]"));
     btnTriplet.setButtonText(tr("Triplet"));
     btnInspectorSections.setButtonText(juce::String::fromUTF8(u8"分区管理"));
+    btnDragMidi.refreshText();
     repaint();
 }
 
@@ -389,51 +556,67 @@ void ToolbarComponent::paint(juce::Graphics& g)
 void ToolbarComponent::resized()
 {
     auto area = getLocalBounds().reduced(6, 6);
-    int gap = 6;
+    const bool compact = getWidth() < 1200;
+    const int gap = compact ? 4 : 6;
+    const int groupGap = compact ? 6 : 12;
+
+    // Right side first so critical actions never overlap left controls.
+    btnInspectorSections.setBounds(area.removeFromRight(compact ? 72 : 82));
+    area.removeFromRight(gap);
+    btnToggleRightZone.setBounds(area.removeFromRight(compact ? 30 : 34));
+    area.removeFromRight(compact ? 3 : 4);
+    btnToggleLeftZone.setBounds(area.removeFromRight(compact ? 30 : 34));
+    area.removeFromRight(gap);
+    btnDragMidi.setBounds(area.removeFromRight(compact ? 82 : 92));
+    area.removeFromRight(gap);
+
+    auto placeLeft = [&area](juce::Component& comp, int desiredWidth) {
+        if (area.getWidth() <= 0)
+        {
+            comp.setBounds(0, 0, 0, 0);
+            return;
+        }
+        const int w = std::min(desiredWidth, area.getWidth());
+        comp.setBounds(area.removeFromLeft(w));
+    };
+    auto takeLeftGap = [&area](int g) {
+        area.removeFromLeft(std::min(g, area.getWidth()));
+    };
 
     // 1. View switcher (Left)
-    btnToggleView.setBounds(area.removeFromLeft(110));
-    area.removeFromLeft(gap * 2);
+    placeLeft(btnToggleView, compact ? 92 : 110);
+    takeLeftGap(groupGap);
 
-    // 2. Editing tools (Independent regular rounded rectangles with uniform spacing)
-    int toolW = 32;
-    int toolGap = 3;
-    btnSelect.setBounds(area.removeFromLeft(toolW));
-    area.removeFromLeft(toolGap);
-    btnSplit.setBounds(area.removeFromLeft(toolW));
-    area.removeFromLeft(toolGap);
-    btnErase.setBounds(area.removeFromLeft(toolW));
-    area.removeFromLeft(toolGap);
-    btnDraw.setBounds(area.removeFromLeft(toolW));
-    area.removeFromLeft(gap * 2);
-
-
+    // 2. Editing tools
+    const int toolW = compact ? 30 : 32;
+    const int toolGap = compact ? 2 : 3;
+    placeLeft(btnSelect, toolW);
+    takeLeftGap(toolGap);
+    placeLeft(btnSplit, toolW);
+    takeLeftGap(toolGap);
+    placeLeft(btnErase, toolW);
+    takeLeftGap(toolGap);
+    placeLeft(btnDraw, toolW);
+    takeLeftGap(groupGap);
 
     // 3. Snap & Quantize
-    btnSnapToggle.setBounds(area.removeFromLeft(76));
-    area.removeFromLeft(gap);
-    snapCombo.setBounds(area.removeFromLeft(96));
-    area.removeFromLeft(gap);
-    btnTriplet.setBounds(area.removeFromLeft(70));
-    area.removeFromLeft(gap * 2);
+    placeLeft(btnSnapToggle, compact ? 66 : 76);
+    takeLeftGap(gap);
+    placeLeft(snapCombo, compact ? 84 : 96);
+    takeLeftGap(gap);
+    placeLeft(btnTriplet, compact ? 60 : 70);
+    takeLeftGap(groupGap);
 
     // Multi-track visibility in Piano Roll
-    btnVisibleTracks.setBounds(area.removeFromLeft(82));
-    area.removeFromLeft(gap);
+    placeLeft(btnVisibleTracks, compact ? 72 : 82);
+    takeLeftGap(gap);
 
     // Note Coloring Mode Combo
-    coloringModeCombo.setBounds(area.removeFromLeft(145));
-    area.removeFromLeft(gap);
+    placeLeft(coloringModeCombo, compact ? 118 : 145);
+    takeLeftGap(gap);
 
     // Follow Playhead Mode Combo
-    followPlayheadCombo.setBounds(area.removeFromLeft(125));
-
-    // 4. Right side: Window Layout Controls & Sections button
-    btnInspectorSections.setBounds(area.removeFromRight(82));
-    area.removeFromRight(gap);
-    btnToggleRightZone.setBounds(area.removeFromRight(34));
-    area.removeFromRight(4);
-    btnToggleLeftZone.setBounds(area.removeFromRight(34));
+    placeLeft(followPlayheadCombo, compact ? 104 : 125);
 }
 
 void ToolbarComponent::showVisibleTracksMenu()

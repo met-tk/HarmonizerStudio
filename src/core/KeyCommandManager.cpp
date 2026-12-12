@@ -1,3 +1,4 @@
+#include "AppPaths.h"
 #include "KeyCommandManager.h"
 #include "Localization.h"
 
@@ -102,6 +103,54 @@ void KeyCommandManager::initDefaultCommands()
         CommandCategory::Edit,
         { juce::KeyPress('d', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0),
           juce::KeyPress('D', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0) },
+        {}
+    });
+
+    commands.push_back({
+        Cmd_TransposeUp,
+        "Transpose +1 Semitone",
+        CommandCategory::Edit,
+        { juce::KeyPress(juce::KeyPress::upKey) },
+        {}
+    });
+
+    commands.push_back({
+        Cmd_TransposeDown,
+        "Transpose -1 Semitone",
+        CommandCategory::Edit,
+        { juce::KeyPress(juce::KeyPress::downKey) },
+        {}
+    });
+
+    commands.push_back({
+        Cmd_ScaleTransposeUp,
+        "Scale Transpose Up",
+        CommandCategory::Edit,
+        { juce::KeyPress(juce::KeyPress::upKey, juce::ModifierKeys::altModifier, 0) },
+        {}
+    });
+
+    commands.push_back({
+        Cmd_ScaleTransposeDown,
+        "Scale Transpose Down",
+        CommandCategory::Edit,
+        { juce::KeyPress(juce::KeyPress::downKey, juce::ModifierKeys::altModifier, 0) },
+        {}
+    });
+
+    commands.push_back({
+        Cmd_Quantize,
+        "Quantize Notes",
+        CommandCategory::Edit,
+        { juce::KeyPress('q'), juce::KeyPress('Q') },
+        {}
+    });
+
+    commands.push_back({
+        Cmd_Legato,
+        "Legato Notes",
+        CommandCategory::Edit,
+        { juce::KeyPress('l'), juce::KeyPress('L') },
         {}
     });
 
@@ -259,6 +308,22 @@ void KeyCommandManager::initDefaultCommands()
         {},
         {}
     });
+
+    commands.push_back({
+        Cmd_ChordInvertUp,
+        "Chord Invert Up",
+        CommandCategory::Harmony,
+        { juce::KeyPress(juce::KeyPress::upKey, juce::ModifierKeys::commandModifier, 0) },
+        {}
+    });
+
+    commands.push_back({
+        Cmd_ChordInvertDown,
+        "Chord Invert Down",
+        CommandCategory::Harmony,
+        { juce::KeyPress(juce::KeyPress::downKey, juce::ModifierKeys::commandModifier, 0) },
+        {}
+    });
 }
 
 KeyCommand* KeyCommandManager::findCommand(int id)
@@ -376,7 +441,7 @@ juce::String KeyCommandManager::getCategoryName(CommandCategory cat)
 
 juce::File KeyCommandManager::getConfigFile() const
 {
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio");
+    auto dir = AppPaths::dataDirectory();
     dir.createDirectory();
     return dir.getChildFile("key_commands.xml");
 }

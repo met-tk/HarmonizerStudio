@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ModeAnalyzer.h"
+#include "ModalFunctionEngine.h"
+#include "TrackModel.h"
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
@@ -121,12 +123,67 @@ inline int runModeAnalyzerSelfTests()
           && orderedTrack.bestScale == reversedTrack.bestScale
           && std::abs(orderedTrack.confidence - reversedTrack.confidence) < 0.0001f);
 
-    ScaleDefinitions::registerCustomScale("Extended Safety Test", { 0, 14, -1 },
+    const bool addedInvalid = ScaleDefinitions::registerCustomScale("Extended Safety Test", { 0, 14, -1 },
                                           { "I", "II", "VII" });
     const auto custom = ModeAnalyzer::analyzeSelection({ note(60), note(62), note(71) });
     const auto customTrack = ModeAnalyzer::analyze({ note(60), note(62), note(71) }, 5);
-    check("custom intervals outside one octave are normalized safely",
+    check("invalid custom intervals do not break subsequent analyses",
           !custom.topCandidates.empty() && !customTrack.topCandidates.empty());
+    check("out-of-octave, unordered or repeated intervals are rejected without registering",
+          !addedInvalid && !ScaleDefinitions::findScale("Extended Safety Test")
+          && !ScaleDefinitions::registerCustomScale("Unordered", { 0, 5, 3 }, {})
+          && !ScaleDefinitions::registerCustomScale("Duplicate", { 0, 4, 4 }, {})
+          && !ScaleDefinitions::registerCustomScale("Rootless", { 1, 5 }, {}));
+
+    std::vector<NoteEvent> stacked;
+    for (const auto& triad : { std::array{ 60, 64, 67 }, std::array{ 65, 69, 72 }, std::array{ 67, 71, 74 } })
+        for (int p : triad)
+        {
+            auto event = note(p);
+            event.startBeat = (double)(stacked.size() / 3) * 2.0;
+            stacked.push_back(event);
+        }
+    auto permuted = stacked;
+    for (size_t i = 0; i < stacked.size(); i += 3)
+        std::swap(permuted[i], permuted[i + 2]);
+    const auto up = ModeAnalyzer::analyze(stacked, 192);
+    const auto down = ModeAnalyzer::analyze(permuted, 192);
+    check("simultaneous note order cannot change features, candidate scores or ranking",
+          up.pitchDistribution == down.pitchDistribution && up.topCandidates.size() == 192
+          && std::equal(up.topCandidates.begin(), up.topCandidates.end(),
+                        down.topCandidates.begin(), down.topCandidates.end(), [](const auto& a, const auto& b) {
+              return a.tonicPc == b.tonicPc && a.scaleName == b.scaleName
+                  && a.combinedScore == b.combinedScore && a.inScaleRatio == b.inScaleRatio;
+          }));
+    TrackModel local;
+    local.getTimeSignatureTrack()->getTimeSignatures() = { { 1, 0.0, 12.0, 3, 4 } };
+    for (size_t i = 0; i < stacked.size(); ++i) stacked[i].startBeat = (double)(i / 3) * 3;
+    check("whole-track metric weighting follows the actual local meter",
+          ModeAnalyzer::analyze(stacked, 8, 4.0, &local).pitchDistribution
+              == ModeAnalyzer::analyze(stacked, 8, 3.0).pitchDistribution);
+    check("Locrian flat six descends a whole tone to flat five",
+          ModalFunctionEngine::lookup("Locrian", 8).motionTendency == juce::String::fromUTF8(u8"下行全音至 ♭5"));
+    check("major pentatonic does not label the omitted leading tone as a scale member",
+          !ScaleDefinitions::computeLayout(0, "Major Pentatonic").isInScale(71)
+          && ModalFunctionEngine::lookup("Major Pentatonic", 11).degree.contains(juce::String::fromUTF8(u8"调外")));
+    check("unknown scales never substitute Ionian for degree-dependent analysis",
+          !ScaleDefinitions::findScale("Missing mode")
+          && !ScaleDefinitions::computeLayout(0, "Missing mode").isInScale(64)
+          && ModalFunctionEngine::lookup("Missing mode", 4).degree == "--");
+
+    const bool names = ScaleDefinitions::registerCustomScale("Major", { 0, 2, 3, 7, 9 }, {})
+        && ScaleDefinitions::registerCustomScale("Dorian Study", { 0, 2, 3, 7, 9 }, {});
+    const auto all = ModeAnalyzer::analyze(stacked, 256);
+    const auto chosen = ModeAnalyzer::analyzeSelection({ note(60), note(63), note(69) }, 256);
+    auto score = [](const AnalysisResult& result, const juce::String& name) {
+        for (const auto& c : result.topCandidates)
+            if (c.scaleName == name && c.tonicPc == 0) return c.combinedScore;
+        return -1.0f;
+    };
+    check("custom scale names do not inherit unrelated key profiles or characteristic tones",
+          names && score(all, "Major") >= 0 && score(all, "Major") == score(all, "Dorian Study")
+          && score(chosen, "Major") >= 0 && score(chosen, "Major") == score(chosen, "Dorian Study"));
+    ScaleDefinitions::replaceCustomScales({});
     return failures == 0 ? 0 : 1;
 }
 

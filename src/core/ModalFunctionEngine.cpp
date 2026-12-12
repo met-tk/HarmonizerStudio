@@ -1,4 +1,6 @@
 #include "ModalFunctionEngine.h"
+#include "ScaleDefinitions.h"
+#include <algorithm>
 
 namespace Harmonizer
 {
@@ -27,14 +29,15 @@ enum class ChurchModeType
 
 static ChurchModeType identifyChurchMode(const juce::String& scaleName)
 {
-    auto lower = scaleName.toLowerCase();
-    if (lower.contains("dorian")) return ChurchModeType::Dorian;
-    if (lower.contains("phrygian")) return ChurchModeType::Phrygian;
-    if (lower.contains("mixolydian")) return ChurchModeType::Mixolydian;
-    if (lower.contains("lydian")) return ChurchModeType::Lydian;
-    if (lower.contains("aeolian") || lower.contains("natural minor")) return ChurchModeType::Aeolian;
-    if (lower.contains("locrian")) return ChurchModeType::Locrian;
-    if (lower.contains("ionian") || lower.contains("natural major") || lower.contains("major")) return ChurchModeType::Ionian;
+    const auto* scale = ScaleDefinitions::findScale(scaleName);
+    if (!scale || scale->category == "Custom") return ChurchModeType::Other;
+    if (scale->name == "Dorian") return ChurchModeType::Dorian;
+    if (scale->name == "Phrygian") return ChurchModeType::Phrygian;
+    if (scale->name == "Mixolydian") return ChurchModeType::Mixolydian;
+    if (scale->name == "Lydian") return ChurchModeType::Lydian;
+    if (scale->name == "Aeolian (Natural Minor)") return ChurchModeType::Aeolian;
+    if (scale->name == "Locrian") return ChurchModeType::Locrian;
+    if (scale->name == "Ionian (Natural Major)") return ChurchModeType::Ionian;
     return ChurchModeType::Other;
 }
 
@@ -210,7 +213,7 @@ ModalNoteInfo ModalFunctionEngine::lookup(const juce::String& scaleName, int sem
                 case 5:  return { u(u8"4"),          u(u8"调内骨架音 (四度)"),          u(u8"相对稳定 (四度支柱)"),       u(u8"四度协和音 (11)") };
                 case 6:  return { u(u8"♭5 (特征音)"),u(u8"核心特征音 (减五度)"),        u(u8"下行半音至 4"),              u(u8"减五度三全音 (♭5)") };
                 case 7:  return { u(u8"♮5"),         u(u8"调式借用音"),                 u(u8"下行五度至 1"),              u(u8"纯五度支柱 (5)") };
-                case 8:  return { u(u8"♭6"),         u(u8"调内自然音 (小六度)"),        u(u8"下行半音至 ♭5"),             u(u8"小六度延伸 (♭13)") };
+                case 8:  return { u(u8"♭6"),         u(u8"调内自然音 (小六度)"),        u(u8"下行全音至 ♭5"),             u(u8"小六度延伸 (♭13)") };
                 case 9:  return { u(u8"♮6"),         u(u8"调式借用音"),                 u(u8"趋向 ♭7"),                   u(u8"大六度延伸 (13)") };
                 case 10: return { u(u8"♭7"),         u(u8"调内自然音 (小七度)"),        u(u8"上行全音至 1"),              u(u8"小七度色彩 (♭7)") };
                 case 11: return { u(u8"♮7"),         u(u8"调式借用音"),                 u(u8"上行半音至 1 (强倾向)"),      u(u8"大七度导音张力") };
@@ -225,6 +228,20 @@ ModalNoteInfo ModalFunctionEngine::lookup(const juce::String& scaleName, int sem
         default:
         {
             static const char* defDegrees[12] = { "1", "♭2", "2", "♭3", "3", "4", "♯4/♭5", "5", "♭6", "6", "♭7", "7" };
+            const auto* definition = ScaleDefinitions::findScale(scaleName);
+            if (!definition)
+                return { "--", u(u8"缺少音阶定义"), "--", "--" };
+            const auto& intervals = definition->intervals;
+            const auto member = std::find(intervals.begin(), intervals.end(), semi);
+            if (member == intervals.end())
+                return { u(defDegrees[semi]) + u(u8" (调外)"), u(u8"调外音"), "--", u(u8"调外色彩") };
+            if (definition->category == "Custom")
+            {
+                const auto index = (size_t)std::distance(intervals.begin(), member);
+                const auto degree = index < definition->degrees.size()
+                    ? definition->degrees[index] : u(defDegrees[semi]);
+                return { degree, semi == 0 ? u(u8"中心主音") : u(u8"调内音"), "--", u(u8"自定义音阶") };
+            }
             switch (semi)
             {
                 case 0:  return { u(defDegrees[semi]), u(u8"中心主音"),                 u(u8"稳定 (无倾向)"),             u(u8"协和基底 (Tonic)") };

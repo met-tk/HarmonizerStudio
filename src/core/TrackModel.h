@@ -5,6 +5,7 @@
 #include "MidiModel.h"
 #include <vector>
 #include <memory>
+#include <limits>
 
 namespace juce
 {
@@ -37,6 +38,15 @@ struct MidiClip
     bool hasCustomColor = false;
     bool isMuted = false;
     bool isSelected = false;
+
+    // Passive SMF events use the same absolute quarter-note timeline as notes.
+    // They are round-tripped, never sent to the live instrument as editor input.
+    std::vector<juce::MidiMessage> midiEvents;
+    void shiftContents(double delta)
+    {
+        for (auto& n : notes) n.startBeat += delta;
+        for (auto& event : midiEvents) event.addToTimeStamp(delta);
+    }
 };
 
 struct AudioClip
@@ -62,6 +72,7 @@ struct PlaybackNoteEvent
     double lengthBeats = 1.0;
     float velocity = 0.8f;
     bool isMuted = false;
+    int midiChannel = 0;
 };
 
 enum class ChordDisplayMode
@@ -74,6 +85,8 @@ enum class ChordDisplayMode
 
 struct ChordEvent
 {
+    bool operator==(const ChordEvent&) const = default;
+    bool setSymbol(const juce::String& name, const juce::String& roman);
     int64_t id = 0;
     double startBeat = 0.0;
     double lengthBeats = 4.0;
@@ -87,6 +100,7 @@ struct ChordEvent
 // Mode / Tonality event on dedicated Mode Track
 struct ModeEvent
 {
+    bool operator==(const ModeEvent&) const = default;
     int64_t id = 0;
     double startBeat = 0.0;
     double lengthBeats = 16.0;
@@ -119,12 +133,25 @@ struct TimeSignatureEvent
     int denominator = 4;
     juce::Colour color = juce::Colour(0xff8b5cf6); // Purple
     bool isSelected = false;
+    int clocksPerClick = 24;
+    int thirtySecondsPerQuarter = 8;
 };
 
 enum class TempoTransitionType
 {
     Jump = 0, // Step change
     Ramp = 1  // Linear transition to next tempo point
+};
+
+// Local tempo as a linear function of quarter-note position, valid up to
+// (but excluding) the next event. Both transport and renderer use this map.
+struct TempoSegment
+{
+    double bpm = 120.0;
+    double slope = 0.0;
+    double endBeat = std::numeric_limits<double>::infinity();
+    double secondsForBeats(double delta) const;
+    double beatsForSeconds(double seconds) const;
 };
 
 struct TempoEvent
@@ -141,6 +168,10 @@ class Track
 {
 public:
     Track(int id, const juce::String& name, TrackType type);
+    bool isBlankPianoPlaceholder() const;
+    bool mergeWouldUnmuteChannelEvents(const std::vector<int64_t>& clipIds) const;
+    bool hasUneditedExampleHarmony() const;
+    bool isExampleChord(const ChordEvent&) const;
     virtual ~Track() = default;
 
     int getId() const                      { return trackId; }
@@ -267,6 +298,11 @@ public:
     }
 
 private:
+    friend class TrackModel;
+    // Deliberately not copied to cloned or deserialised tracks.
+    friend class ProjectFile;
+    bool initialPiano = false;
+    bool initialHarmony = false;
     int trackId = 0;
     juce::String trackName;
     TrackType trackType;
@@ -342,6 +378,7 @@ public:
     Track* getTrackById(int id);
     const Track* getTrackById(int id) const;
     Track* getActiveInstrumentTrack();
+    const Track* getAnalysisInstrumentTrack() const;
     Track* getChordTrack();
     Track* getModeTrack();
     // Update every mode block intersecting [startBeat, endBeat). If there are
@@ -355,10 +392,14 @@ public:
     Track* getTempoTrack();
     const Track* getTempoTrack() const;
 
+    TempoSegment getTempoSegment(double beat, double fallbackBpm) const;
     double getTempoAtBeat(double beat, double fallbackBpm = 120.0) const;
     double getSecondsBetweenBeats(double startBeat, double endBeat, double fallbackBpm = 120.0) const;
     double getBeatAfterSeconds(double startBeat, double seconds, double fallbackBpm = 120.0) const;
     void setFallbackTempoBpm(double bpm);
+    bool setTransportTempo(MidiModel&, double beat, double bpm);
+    bool setTransportMeter(MidiModel&, double beat, int numerator, int denominator);
+    bool canEditTempoAt(double beat) const;
 
     Track* addTrack(const juce::String& name, TrackType type);
     static double getAudioFileDuration(const juce::File& file);
@@ -407,7 +448,12 @@ public:
     // Arranger event selection & batch operations
     void clearAllArrangerSelection();
     void selectAllArrangerEvents();
-    int getSelectedArrangerEventCount() const;
+    int getSelectedArrangerEventCount(bool editableOnly = false) const;
+    bool canEditActiveClip() const
+    {
+        const auto* track = getTrackById(activeTrackId);
+        return track && !track->isLocked() && track->getType() == TrackType::Instrument && getActiveClip();
+    }
 
     // Track-level selection
     void clearAllTrackSelection()
@@ -451,7 +497,7 @@ public:
     void validateActiveClip();
 
     // Context effective mode lookup at given beat (Mode Track only)
-    const ModeEvent* findEffectiveModeAtBeat(double beat) const;
+    const ModeEvent* findEffectiveModeAtBeat(double beat, const Track* source = nullptr) const;
     void getModeAtBeat(double beat, int defaultTonicPc, const juce::String& defaultScaleName, int& outTonicPc, juce::String& outScaleName) const;
 
     // Cubase-style overlapping marker stratification helper
@@ -503,6 +549,7 @@ public:
     void updateTempoSnapshot();
     void resetToDefaults();
     void replaceProjectData(TrackModel& loaded);
+    uint64_t getProjectGeneration() const { return projectGeneration; }
 
     void triggerTracksChanged()
     {
@@ -525,7 +572,10 @@ public:
 private:
     std::vector<std::unique_ptr<Track>> tracks;
     int nextTrackId = 1;
+    uint64_t projectGeneration = 0;
     int activeTrackId = 1;
+    friend class ProjectFile;
+    int lastInstrumentId = -1; // Opening a global lane should not change the analysis source.
     int64_t activeClipId = 1;
     int barNumberOffset = 0;
     ChordDisplayMode chordDisplayMode = ChordDisplayMode::NameAndRoman;

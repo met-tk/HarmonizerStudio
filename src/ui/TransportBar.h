@@ -11,6 +11,7 @@ namespace Harmonizer
 
 class TransportBar : public juce::Component,
                      public MidiModel::Listener,
+                     private TrackModel::Listener,
                      public AudioEngine::PlayheadListener,
                      public Localization::Listener,
                      public CubaseTheme::Listener
@@ -29,6 +30,11 @@ public:
 
     // Listeners
     void projectSettingsChanged() override;
+    void tempoChanged() override { projectSettingsChanged(); }
+    void timeSignaturesChanged() override { projectSettingsChanged(); }
+    void tracksChanged() override { projectSettingsChanged(); }
+    static void refreshTimingLabels(juce::Label& bpm, juce::Label& meter, const MidiModel&,
+                                    const TrackModel*, double beat);
     void playheadMoved(double beatPosition) override;
     void playbackStateChanged(bool isPlaying) override;
     void languageChanged() override;
@@ -59,6 +65,8 @@ private:
     juce::String currentBarBeatTimecode = "001 . 01 . 01 . 000";
     juce::String currentSecondsTimecode = "00:00:00.000";
 
+    void setTempo(double bpm);
+    double currentTempo() const;
     void updateTimecodeStrings(double beat);
     void updatePlayButtonState(bool isPlaying);
     void showTimeSigPopup();

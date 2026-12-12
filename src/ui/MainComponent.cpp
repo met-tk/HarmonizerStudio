@@ -1,3 +1,4 @@
+#include "../core/AppPaths.h"
 #include "MainComponent.h"
 #include "EventEditors.h"
 #include "SecondaryDominantAction.h"
@@ -31,9 +32,7 @@ bool sameChordSelection(std::vector<NoteEvent> a, std::vector<NoteEvent> b)
     std::sort(a.begin(), a.end(), byId);
     std::sort(b.begin(), b.end(), byId);
     for (size_t i = 0; i < a.size(); ++i)
-        if (a[i].id != b[i].id || a[i].pitch != b[i].pitch
-            || a[i].startBeat != b[i].startBeat || a[i].lengthBeats != b[i].lengthBeats
-            || a[i].velocity != b[i].velocity || a[i].isMuted != b[i].isMuted)
+        if (!a[i].sameContent(b[i]))
             return false;
     return true;
 }
@@ -65,8 +64,8 @@ enum MenuIDs
     Menu_BarOffset
 };
 
-MainComponent::MainComponent()
-    : audioEngine(midiModel)
+MainComponent::MainComponent(bool openAudioDevice)
+    : audioEngine(midiModel, openAudioDevice)
 {
     juce::LookAndFeel::getDefaultLookAndFeel().setDefaultSansSerifTypefaceName("Microsoft YaHei");
     setLookAndFeel(&theme);
@@ -323,12 +322,18 @@ MainComponent::MainComponent()
 
     // Restore all UI state from previous session
     applyUIState();
+    markProjectClean();
 
     // Startup blank project honours the configured default instrument; deferred
     // so the window appears before a heavyweight plugin loads synchronously.
     juce::MessageManager::callAsync([safePtr = juce::Component::SafePointer<MainComponent>(this)]() {
-        if (safePtr != nullptr)
+        if (safePtr != nullptr && safePtr->currentProjectFile == juce::File()
+            && GeneralSettings::getInstance().getDefaultVstName().isNotEmpty()
+            && !safePtr->hasProjectChanges())
+        {
             safePtr->applyDefaultInstrumentToBlankProject();
+            safePtr->markProjectClean();
+        }
     });
 }
 
@@ -738,7 +743,8 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
         menu.addItem(Menu_SaveAs, tr("Save Project As..."));
         menu.addSeparator();
         menu.addItem(Menu_ImportMidi, tr("Import MIDI File (.mid)..."));
-        menu.addItem(Menu_ExportMidi, tr("Export MIDI File (.mid)..."));
+        menu.addItem(Menu_ExportMidi, midiModel.isLoopEnabled()
+            ? tr("Export MIDI (Loop Range)...") : tr("Export MIDI (Full Project)..."));
         menu.addSeparator();
         menu.addItem(Menu_Preferences, tr("Preferences / Audio & VST..."));
         menu.addSeparator();
@@ -749,10 +755,17 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
         menu.addItem(Menu_Undo, tr("Undo (Ctrl+Z)"), undoManager.canUndo());
         menu.addItem(Menu_Redo, tr("Redo (Ctrl+Y)"), undoManager.canRedo());
         menu.addSeparator();
-        menu.addItem(Menu_Copy, tr("Copy (Ctrl+C)"), !midiModel.getSelectedNotes().empty());
-        menu.addItem(Menu_Paste, tr("Paste (Ctrl+V)"));
-        menu.addItem(Menu_Duplicate, tr("Duplicate (Ctrl+D)"), !midiModel.getSelectedNotes().empty());
-        menu.addItem(Menu_Delete, tr("Delete (Del)"), !midiModel.getSelectedNotes().empty());
+        const bool arranging = currentFocusArea == FocusArea::Arranger && trackArranger != nullptr;
+        const bool hasSelection = arranging ? trackModel.getSelectedArrangerEventCount() > 0 : midiModel.hasSelection();
+        const bool editable = arranging ? trackModel.getSelectedArrangerEventCount(true) > 0
+                                        : hasSelection && trackModel.canEditActiveClip();
+        const auto* overview = pianoRoll ? pianoRoll->getOverviewLane() : nullptr;
+        const bool canDeleteOverview = !arranging && !hasSelection && overview && overview->canEditSelection();
+        menu.addItem(Menu_Copy, tr("Copy (Ctrl+C)"), hasSelection);
+        menu.addItem(Menu_Paste, tr("Paste (Ctrl+V)"), arranging ? trackArranger->canPasteEvents()
+            : trackModel.canEditActiveClip() && midiModel.hasCopiedNotes());
+        menu.addItem(Menu_Duplicate, tr("Duplicate (Ctrl+D)"), editable);
+        menu.addItem(Menu_Delete, tr("Delete (Del)"), editable || canDeleteOverview);
         menu.addSeparator();
         menu.addItem(Menu_SelectAll, tr("Select All (Ctrl+A)"));
     }
@@ -846,7 +859,12 @@ void MainComponent::menuItemSelected(int menuItemID, int)
             }
             break;
         }
-        case Menu_SelectAll:    midiModel.selectAll(); break;
+        case Menu_SelectAll:
+            if (currentFocusArea == FocusArea::Arranger && trackArranger != nullptr)
+                trackModel.selectAllArrangerEvents();
+            else
+                midiModel.selectAll();
+            break;
 
         case Menu_PlayPause:    audioEngine.isPlaying() ? audioEngine.pause() : audioEngine.play(); break;
         case Menu_Stop:         audioEngine.stop(); break;
@@ -864,7 +882,7 @@ void MainComponent::menuItemSelected(int menuItemID, int)
         case 204: setViewLayout(ViewLayout::DualWindow); break;
         case 205:
         {
-            juce::FileChooser chooser(tr("Save Workspace Preset"), juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio/workspaces"), "*.xml");
+            juce::FileChooser chooser(tr("Save Workspace Preset"), AppPaths::dataDirectory().getChildFile("workspaces"), "*.xml");
             if (chooser.browseForFileToSave(true))
             {
                 auto f = chooser.getResult();
@@ -878,7 +896,7 @@ void MainComponent::menuItemSelected(int menuItemID, int)
         }
         case 206:
         {
-            juce::FileChooser chooser(tr("Load Workspace Preset"), juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("HarmonizerStudio/workspaces"), "*.xml");
+            juce::FileChooser chooser(tr("Load Workspace Preset"), AppPaths::dataDirectory().getChildFile("workspaces"), "*.xml");
             if (chooser.browseForFileToOpen())
             {
                 auto f = chooser.getResult();
@@ -893,7 +911,7 @@ void MainComponent::menuItemSelected(int menuItemID, int)
             juce::AlertWindow::showMessageBoxAsync(
                 juce::AlertWindow::InfoIcon,
                 "About Harmonizer Studio",
-                "Harmonizer Studio v0.1.0 (Phase 1 Build)\n"
+                "Harmonizer Studio v" JUCE_APPLICATION_VERSION_STRING "\n"
                 "A Cubase-inspired MIDI Reharmonization & VST3 Workstation.\n\n"
                 "Created for professional music composers.");
             break;
@@ -903,14 +921,48 @@ void MainComponent::menuItemSelected(int menuItemID, int)
 //==============================================================================
 // File Operations
 //==============================================================================
+void MainComponent::markProjectClean()
+{
+    audioEngine.capturePluginStatesToTracks();
+    savedContentDigest = ProjectFile::contentDigest(midiModel, trackModel);
+}
+
+bool MainComponent::hasProjectChanges()
+{
+    audioEngine.capturePluginStatesToTracks();
+    return savedContentDigest.isEmpty() || ProjectFile::contentDigest(midiModel, trackModel) != savedContentDigest;
+}
+
+bool MainComponent::confirmProjectReplacement()
+{
+    if (checkingProjectChange || projectDialogOpen) return false;
+    const juce::ScopedValueSetter<bool> checking(checkingProjectChange, true);
+    if (!hasProjectChanges()) return true;
+
+    const auto name = currentProjectFile == juce::File() ? tr("New Project") : currentProjectFile.getFileName();
+    const int answer = askToSaveChanges(name);
+    return answer == 2 || (answer == 1 && saveProject());
+}
+
+int MainComponent::askToSaveChanges(const juce::String& name)
+{
+    return juce::AlertWindow::showYesNoCancelBox(juce::AlertWindow::QuestionIcon,
+        tr("Unsaved changes"), name + "\n" + tr("Save changes before continuing?"),
+        tr("Save"), tr("Discard"), tr("Cancel"), this);
+}
+
 void MainComponent::newProject()
 {
+    if (!confirmProjectReplacement()) return;
     audioEngine.stop();
+    ScaleDefinitions::replaceCustomScales({});
     midiModel.resetToDefaults();
     trackModel.resetToDefaults();
+    qualityEditSession = {};
     applyDefaultInstrumentToBlankProject();
     undoManager.clearUndoHistory();
     currentProjectFile = juce::File();
+    markProjectClean();
 }
 
 void MainComponent::applyDefaultInstrumentToBlankProject()
@@ -959,67 +1011,101 @@ void MainComponent::applyDefaultInstrumentToBlankProject()
 
 void MainComponent::openProject()
 {
-    juce::FileChooser chooser("Open Harmonizer Project", juce::File(), "*.reharm");
-    if (chooser.browseForFileToOpen())
+    if (checkingProjectChange || projectDialogOpen) return;
+    juce::File file;
     {
-        auto file = chooser.getResult();
-        if (file.existsAsFile())
-        {
-            audioEngine.stop();
-            if (ProjectFile::loadProject(midiModel, file, &trackModel))
-            {
-                currentProjectFile = file;
-                undoManager.clearUndoHistory();
-                juce::StringArray unavailable;
-                for (const auto& track : trackModel.getTracks())
-                    if (track->getType() == TrackType::Instrument && track->getAssignedVstName().isNotEmpty()
-                        && !audioEngine.getVstHostManager().hasLoadedPlugin(track->getId()))
-                        unavailable.add(track->getName() + " / " + track->getAssignedVstName());
-                if (!unavailable.isEmpty())
-                    juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                        tr("Some instruments could not be restored"), unavailable.joinIntoString("\n") + "\n\n"
-                        + tr("Using built-in instruments temporarily. Saved sounds are preserved. Scan or import the plugins, then retry on each track."));
-            }
-            else
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                    "Open Project Failed", "The selected project could not be loaded.");
-        }
+        const juce::ScopedValueSetter<bool> choosing(projectDialogOpen, true);
+        juce::FileChooser chooser(tr("Open Harmonizer Project"), juce::File(), "*.reharm");
+        if (!chooser.browseForFileToOpen()) return;
+        file = chooser.getResult();
     }
+    openProjectFile(file);
 }
 
-void MainComponent::saveProject()
+void MainComponent::openProjectFile(const juce::File& file)
 {
-    if (currentProjectFile.existsAsFile())
+    if (!file.existsAsFile() || !confirmProjectReplacement()) return;
+    audioEngine.stop();
+    if (!ProjectFile::loadProject(midiModel, file, &trackModel))
     {
-        audioEngine.capturePluginStatesToTracks();
-        if (!ProjectFile::saveProject(midiModel, currentProjectFile, &trackModel))
-            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                "Save Project Failed", "The project could not be saved.");
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+            tr("Open Project Failed"), tr("The selected project could not be loaded."));
+        return;
     }
-    else
+
+    currentProjectFile = file;
+    qualityEditSession = {};
+    pianoRoll->revealActiveNotes();
+    undoManager.clearUndoHistory();
+    markProjectClean();
+    juce::StringArray missingScales;
+    auto checkScale = [&](const juce::String& name) {
+        if (name.isNotEmpty() && ScaleDefinitions::findScale(name) == nullptr)
+            missingScales.addIfNotAlreadyThere(name);
+    };
+    checkScale(midiModel.getScaleName());
+    for (const auto& track : trackModel.getTracks())
     {
-        saveProjectAs();
+        for (const auto& mode : track->getModes()) checkScale(mode.scaleName);
+        for (const auto& mode : track->getAuxModes()) checkScale(mode.scaleName);
     }
+    if (!missingScales.isEmpty())
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+            tr("Missing scale definitions"), missingScales.joinIntoString("\n") + "\n\n"
+            + tr("MIDI notes are intact. Recreate these scales or choose another scale before using scale-based edits."));
+
+    juce::StringArray unavailable;
+    for (const auto& track : trackModel.getTracks())
+        if (track->getType() == TrackType::Instrument && track->getAssignedVstName().isNotEmpty()
+            && !audioEngine.getVstHostManager().hasLoadedPlugin(track->getId()))
+            unavailable.add(track->getName() + " / " + track->getAssignedVstName());
+    if (!unavailable.isEmpty())
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+            tr("Some instruments could not be restored"), unavailable.joinIntoString("\n") + "\n\n"
+            + tr("Using built-in instruments temporarily. Saved sounds are preserved. Scan or import the plugins, then retry on each track."));
 }
 
-void MainComponent::saveProjectAs()
+bool MainComponent::writeProjectFile(const juce::File& file)
 {
-    juce::FileChooser chooser("Save Harmonizer Project", juce::File(), "*.reharm");
-    if (chooser.browseForFileToSave(true))
+    // A pointer-drag preview may not yet have published its final copy,
+    // including the empty buffer after the last note was removed.
+    if (trackModel.canEditActiveClip()) trackModel.syncActiveClipNotes(midiModel.getNotes());
+    audioEngine.capturePluginStatesToTracks();
+    if (!ProjectFile::saveProject(midiModel, file, &trackModel))
     {
-        auto file = chooser.getResult();
-        if (file != juce::File())
-        {
-            if (file.getFileExtension().isEmpty())
-                file = file.withFileExtension("reharm");
-            audioEngine.capturePluginStatesToTracks();
-            if (ProjectFile::saveProject(midiModel, file, &trackModel))
-                currentProjectFile = file;
-            else
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                    "Save Project Failed", "The project could not be saved.");
-        }
+        showSaveFailure();
+        return false;
     }
+    currentProjectFile = file;
+    savedContentDigest = ProjectFile::contentDigest(midiModel, trackModel);
+    return true;
+}
+
+void MainComponent::showSaveFailure()
+{
+    juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+        tr("Save Project Failed"), tr("The project could not be saved."));
+}
+
+juce::File MainComponent::chooseProjectSaveFile()
+{
+    juce::FileChooser chooser(tr("Save Harmonizer Project"), currentProjectFile, "*.reharm");
+    return chooser.browseForFileToSave(true) ? chooser.getResult() : juce::File();
+}
+
+bool MainComponent::saveProject()
+{
+    return currentProjectFile.existsAsFile() ? writeProjectFile(currentProjectFile) : saveProjectAs();
+}
+
+bool MainComponent::saveProjectAs()
+{
+    if (projectDialogOpen) return false;
+    const juce::ScopedValueSetter<bool> choosing(projectDialogOpen, true);
+    auto file = chooseProjectSaveFile();
+    if (file == juce::File()) return false;
+    if (file.getFileExtension().isEmpty()) file = file.withFileExtension("reharm");
+    return writeProjectFile(file);
 }
 
 void MainComponent::importMidiFile()
@@ -1031,10 +1117,10 @@ void MainComponent::importMidiFile()
         if (file.existsAsFile())
         {
             audioEngine.stop();
-            if (ProjectFile::importMidi(midiModel, file, &trackModel))
+            pianoRoll->getCanvas().flushPendingNotePreview();
+            if (ProjectFile::importMidi(midiModel, file, &trackModel, &undoManager))
             {
-                undoManager.clearUndoHistory();
-                pianoRoll->scrollToBeat(0.0);
+                pianoRoll->revealActiveNotes();
             }
             else
             {
@@ -1047,17 +1133,18 @@ void MainComponent::importMidiFile()
 
 void MainComponent::exportMidiFile()
 {
-    juce::FileChooser chooser("Export Standard MIDI File", juce::File(), "*.mid");
+    juce::FileChooser chooser(midiModel.isLoopEnabled()
+        ? tr("Export MIDI (Loop Range)...") : tr("Export MIDI (Full Project)..."), juce::File(), "*.mid");
     if (chooser.browseForFileToSave(true))
     {
         auto file = chooser.getResult();
         if (file != juce::File())
         {
-            double rStart = midiModel.getLoopStart();
-            double rEnd = midiModel.getLoopEnd();
+            double rStart = midiModel.isLoopEnabled() ? midiModel.getLoopStart() : -1.0;
+            double rEnd = midiModel.isLoopEnabled() ? midiModel.getLoopEnd() : -1.0;
             if (!ProjectFile::exportMidi(midiModel, file, &trackModel, rStart, rEnd))
                 juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                    "MIDI Export Failed", "The MIDI file could not be written.");
+                    tr("MIDI Export Failed"), tr("The MIDI file could not be written."));
         }
     }
 }
@@ -1067,9 +1154,12 @@ void MainComponent::exportMidiFile()
 //==============================================================================
 bool MainComponent::isInterestedInFileDrag(const juce::StringArray& files)
 {
+    const auto dragExportDir = AppStateManager::getAppDataDir().getChildFile("drag_export");
     for (const auto& f : files)
     {
         const juce::File file(f);
+        if (file.isAChildOf(dragExportDir))
+            continue;
         if (file.hasFileExtension(".mid") || file.hasFileExtension(".midi")
             || file.hasFileExtension(".reharm") || isDroppedAudioFile(file))
             return true;
@@ -1085,15 +1175,7 @@ void MainComponent::filesDropped(const juce::StringArray& files, int x, int y)
         juce::File file(f);
         if (file.hasFileExtension(".reharm"))
         {
-            audioEngine.stop();
-            if (ProjectFile::loadProject(midiModel, file, &trackModel))
-            {
-                currentProjectFile = file;
-                undoManager.clearUndoHistory();
-            }
-            else
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                    "Open Project Failed", "The dropped project could not be loaded.");
+            openProjectFile(file);
             return;
         }
     }
@@ -1101,7 +1183,7 @@ void MainComponent::filesDropped(const juce::StringArray& files, int x, int y)
     int targetTrackId = -1;
     double dropBeat = std::max(0.0, audioEngine.getPlayheadBeat());
     if (midiModel.isSnapEnabled())
-        dropBeat = std::max(0.0, midiModel.quantizeBeat(dropBeat));
+        dropBeat = std::max(0.0, midiModel.quantizeBeat(dropBeat, &trackModel));
     if (trackArranger != nullptr)
     {
         const auto localPoint = trackArranger->getLocalPoint(this, juce::Point<int>(x, y));
@@ -1414,32 +1496,9 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
                 audioEngine.setMetronomeEnabled(!audioEngine.isMetronomeEnabled());
                 if (transport) transport->refreshMetronomeState();
                 return true;
-            case Cmd_Copy:
-                if (currentFocusArea == FocusArea::Arranger && trackArranger != nullptr)
-                    trackArranger->copySelectedEvents();
-                else
-                    midiModel.copySelectedNotes();
-                return true;
-            case Cmd_Paste:
-                if (currentFocusArea == FocusArea::Arranger && trackArranger != nullptr)
-                    trackArranger->pasteEvents(audioEngine.getPlayheadBeat());
-                else
-                {
-                    double clipStart = -1.0, clipEnd = -1.0;
-                    if (const auto* clip = trackModel.getActiveClip()) { clipStart = clip->startBeat; clipEnd = clip->startBeat + clip->lengthBeats; }
-                    midiModel.pasteNotes(audioEngine.getPlayheadBeat(), &undoManager, clipStart, clipEnd, &trackModel);
-                }
-                return true;
-            case Cmd_Duplicate:
-                if (currentFocusArea == FocusArea::Arranger && trackArranger != nullptr)
-                    trackArranger->duplicateSelectedEvents();
-                else
-                {
-                    double clipStart = -1.0, clipEnd = -1.0;
-                    if (const auto* clip = trackModel.getActiveClip()) { clipStart = clip->startBeat; clipEnd = clip->startBeat + clip->lengthBeats; }
-                    midiModel.duplicateSelectedNotes(&undoManager, clipStart, clipEnd, &trackModel);
-                }
-                return true;
+            case Cmd_Copy:        menuItemSelected(Menu_Copy, 1); return true;
+            case Cmd_Paste:       menuItemSelected(Menu_Paste, 1); return true;
+            case Cmd_Duplicate:   menuItemSelected(Menu_Duplicate, 1); return true;
             case Cmd_Delete:
             {
                 if (currentFocusArea == FocusArea::KeyEditor)
@@ -1486,14 +1545,17 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
                 }
                 break;
             }
-            case Cmd_SelectAll:
-                if (currentFocusArea == FocusArea::Arranger && trackArranger != nullptr)
-                    trackModel.selectAllArrangerEvents();
-                else
-                    midiModel.selectAll();
-                return true;
+            case Cmd_SelectAll:   menuItemSelected(Menu_SelectAll, 1); return true;
             case Cmd_OctaveUp:
             case Cmd_OctaveDown:
+            case Cmd_TransposeUp:
+            case Cmd_TransposeDown:
+            case Cmd_ScaleTransposeUp:
+            case Cmd_ScaleTransposeDown:
+            case Cmd_Quantize:
+            case Cmd_Legato:
+            case Cmd_ChordInvertUp:
+            case Cmd_ChordInvertDown:
             {
                 auto* focused = juce::Component::getCurrentlyFocusedComponent();
                 if (currentFocusArea != FocusArea::KeyEditor || pianoRoll == nullptr
@@ -1501,8 +1563,22 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
                     || focused == nullptr
                     || (focused != pianoRoll.get() && !pianoRoll->isParentOf(focused)))
                     return false;
-                NoteEditOperations::transposeSelectedOctave(midiModel, trackModel, undoManager,
-                    cmd == Cmd_OctaveUp ? 1 : -1);
+                if (cmd == Cmd_OctaveUp || cmd == Cmd_OctaveDown)
+                    NoteEditOperations::transposeSelectedOctave(midiModel, trackModel, undoManager,
+                        cmd == Cmd_OctaveUp ? 1 : -1);
+                else if (cmd == Cmd_TransposeUp || cmd == Cmd_TransposeDown)
+                    NoteEditOperations::transposeSelectedSemitone(midiModel, trackModel, undoManager,
+                        cmd == Cmd_TransposeUp ? 1 : -1);
+                else if (cmd == Cmd_ScaleTransposeUp || cmd == Cmd_ScaleTransposeDown)
+                    NoteEditOperations::transposeSelectedInScale(midiModel, trackModel, undoManager,
+                        cmd == Cmd_ScaleTransposeUp ? 1 : -1);
+                else if (cmd == Cmd_Quantize)
+                    NoteEditOperations::quantizeSelectedNotes(midiModel, trackModel, undoManager);
+                else if (cmd == Cmd_Legato)
+                    NoteEditOperations::legatoSelectedNotes(midiModel, trackModel, undoManager);
+                else if (midiModel.getSelectedNotes().size() >= 3)
+                    applyChordVoicing(cmd == Cmd_ChordInvertUp
+                        ? ChordShapeVoicing::InvertUp : ChordShapeVoicing::InvertDown);
                 return true;
             }
 

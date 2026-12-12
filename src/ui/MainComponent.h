@@ -36,7 +36,7 @@ class MainComponent : public juce::Component,
                       public CubaseTheme::Listener
 {
 public:
-    MainComponent();
+    explicit MainComponent(bool openAudioDevice = true);
     ~MainComponent() override;
 
     void paint(juce::Graphics& g) override;
@@ -159,9 +159,7 @@ public:
                 lblBpm.setJustificationType(juce::Justification::centred);
                 lblBpm.setEditable(true);
                 lblBpm.onTextChange = [this]() {
-                    double newBpm = lblBpm.getText().getDoubleValue();
-                    if (newBpm >= 20.0 && newBpm <= 400.0)
-                        owner.midiModel.setBpm(newBpm);
+                    setTempo(lblBpm.getText().getDoubleValue());
                 };
                 lblBpm.addMouseListener(this, false);
                 addAndMakeVisible(lblBpm);
@@ -173,6 +171,7 @@ public:
                 lblTimeSig.setJustificationType(juce::Justification::centred);
                 lblTimeSig.addMouseListener(this, false);
                 addAndMakeVisible(lblTimeSig);
+                projectSettingsChanged();
 
                 // Docks for Floating Key Editor Window
                 leftInspector = std::make_unique<InspectorComponent>(
@@ -484,19 +483,25 @@ public:
             }
 
             // TrackModel::Listener
-            void tracksChanged() override {}
-            void activeClipChanged() override {}
-            void markersChanged() override {}
-            void timeSignaturesChanged() override
+            void tracksChanged() override { projectSettingsChanged(); }
+            void timeSignaturesChanged() override { projectSettingsChanged(); }
+            void tempoChanged() override { projectSettingsChanged(); }
+
+            double currentTempo() const
             {
-                lblTimeSig.setText(juce::String(owner.midiModel.getTimeSigNumerator()) + "/" + juce::String(owner.midiModel.getTimeSigDenominator()), juce::dontSendNotification);
+                return owner.trackModel.getTempoAtBeat(owner.audioEngine.getPlayheadBeat(), owner.midiModel.getBpm());
+            }
+
+            void setTempo(double bpm)
+            {
+                owner.trackModel.setTransportTempo(owner.midiModel, owner.audioEngine.getPlayheadBeat(), bpm);
+                projectSettingsChanged();
             }
 
             void projectSettingsChanged() override
             {
                 btnLoop.setToggleState(owner.midiModel.isLoopEnabled(), juce::dontSendNotification);
-                lblBpm.setText(juce::String(owner.midiModel.getBpm(), 1) + " BPM", juce::dontSendNotification);
-                lblTimeSig.setText(juce::String(owner.midiModel.getTimeSigNumerator()) + "/" + juce::String(owner.midiModel.getTimeSigDenominator()), juce::dontSendNotification);
+                playheadMoved(owner.audioEngine.getPlayheadBeat());
             }
 
             void updatePlayButtonState(bool isPlaying)
@@ -530,13 +535,16 @@ public:
                 updatePlayButtonState(isPlaying);
             }
 
-            void playheadMoved(double) override {}
+            void playheadMoved(double beat) override
+            {
+                TransportBar::refreshTimingLabels(lblBpm, lblTimeSig, owner.midiModel, &owner.trackModel, beat);
+            }
 
             void mouseDown(const juce::MouseEvent& e) override
             {
                 if (e.eventComponent == &lblBpm || lblBpm.getBounds().contains(e.getPosition()))
                 {
-                    detachedDragStartBpm = owner.midiModel.getBpm();
+                    detachedDragStartBpm = currentTempo();
                 }
                 else if (e.eventComponent == &lblTimeSig || lblTimeSig.getBounds().contains(e.getPosition()))
                 {
@@ -560,11 +568,8 @@ public:
                         else if (res == 6) { num = 7; den = 8; }
                         else return;
 
-                        owner.midiModel.setTimeSignature(num, den);
-                        owner.trackModel.setDefaultTimeSignature(num, den);
-                        owner.trackModel.triggerTimeSignaturesChanged();
-                        owner.trackModel.triggerTracksChanged();
-                        lblTimeSig.setText(juce::String(num) + "/" + juce::String(den), juce::dontSendNotification);
+                        owner.trackModel.setTransportMeter(owner.midiModel, owner.audioEngine.getPlayheadBeat(), num, den);
+                        projectSettingsChanged();
                         repaint();
                     });
                 }
@@ -575,10 +580,10 @@ public:
                 if (e.eventComponent == &lblBpm || lblBpm.getBounds().contains(e.getPosition()))
                 {
                     double delta = -e.getDistanceFromDragStartY() * 0.1;
-                    double current = owner.midiModel.getBpm();
+                    double current = currentTempo();
                     double newBpm = std::clamp(std::round(detachedDragStartBpm + delta), 20.0, 400.0);
                     if (std::abs(newBpm - current) >= 1.0)
-                        owner.midiModel.setBpm(newBpm);
+                        setTempo(newBpm);
                 }
             }
 
@@ -587,8 +592,8 @@ public:
                 if (e.eventComponent == &lblBpm || lblBpm.getBounds().contains(e.getPosition()))
                 {
                     double delta = (wheel.deltaY > 0 ? 1.0 : -1.0);
-                    double newBpm = std::clamp(owner.midiModel.getBpm() + delta, 20.0, 400.0);
-                    owner.midiModel.setBpm(newBpm);
+                    double newBpm = std::clamp(currentTempo() + delta, 20.0, 400.0);
+                    setTempo(newBpm);
                 }
             }
 
@@ -833,6 +838,7 @@ public:
     /// In full-screen Key Editor view the close button exits back to the
     /// arranger instead of quitting; returns true when the close was consumed.
     bool handleWindowCloseRequest();
+    bool confirmProjectReplacement();
 
     /// Called by MainWindow on close — collects current state and writes ui_state.xml
     void collectAndSaveUIState();
@@ -912,11 +918,23 @@ private:
     std::unique_ptr<KeyEditorWindow> detachedKeyEditorWindow;
 
     juce::File currentProjectFile;
+    juce::String savedContentDigest;
+    bool checkingProjectChange = false;
+    bool projectDialogOpen = false;
+    friend int runProjectSelfTests();
+    friend struct TimelineEditSessionTests;
+    virtual int askToSaveChanges(const juce::String& projectName);
+    virtual juce::File chooseProjectSaveFile();
+    virtual void showSaveFailure();
+    void markProjectClean();
+    bool hasProjectChanges();
+    void openProjectFile(const juce::File&);
+    bool writeProjectFile(const juce::File&);
 
     void newProject();
     void openProject();
-    void saveProject();
-    void saveProjectAs();
+    bool saveProject();
+    bool saveProjectAs();
     void importMidiFile();
     void exportMidiFile();
     void startSecondaryDominantPlacement();
